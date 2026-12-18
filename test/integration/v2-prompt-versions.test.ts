@@ -18,6 +18,7 @@ import {
 } from "vitest";
 
 import { PROMPT_LINKING } from "../../src/prompt-link.js";
+import { SESSION_HOLDS } from "../../src/session-holds.js";
 
 // Drives the built OpenCode 2 entrypoint against a local server that plays
 // both the Langfuse OTLP collector and the Prompt Management API, with
@@ -30,7 +31,9 @@ const OtlpValueSchema = Schema.Struct({
 });
 const OtlpSpanSchema = Schema.Struct({
   name: Schema.String,
+  traceId: Schema.String,
   spanId: Schema.String,
+  parentSpanId: Schema.optional(Schema.String),
   attributes: Schema.Array(
     Schema.Struct({ key: Schema.String, value: OtlpValueSchema }),
   ),
@@ -48,6 +51,9 @@ const OtlpBodySchema = Schema.Struct({
 type OtlpSpan = typeof OtlpSpanSchema.Type;
 type ExportedSpan = {
   name: string;
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
   attributes: Record<string, string | number | boolean>;
 };
 
@@ -127,6 +133,9 @@ let promptHandler: (url: URL, response: ServerResponse) => void;
 let server: Server;
 let plugin: (typeof import("../../src/v2.js"))["default"];
 const cleanups: (() => Promise<void>)[] = [];
+// While set, the collector holds its answers to exports here, so a flush
+// stays pending until the test lets them go.
+let heldExports: (() => void)[] | undefined;
 
 // The host's plugin storage and session lookup. Storage outlives a plugin
 // instance, so every instance of this file shares one map.
@@ -227,23 +236,42 @@ const createEventQueue = () => {
   };
 };
 
-const startInstance = async (options?: unknown) => {
+// What a test replaces of the host: the session lookup, and a step awaited
+// by this instance's storage reads and writes before they touch the shared
+// store, which holds a callback inside its wait.
+type HostOverrides = {
+  getSession?: (input: {
+    sessionID: string;
+  }) => Promise<{ id: string; parentID?: string }>;
+  beforeStorage?: (operation: "get" | "set", key: string) => Promise<unknown>;
+};
+
+// `location` is the instance's `ctx.location`; without it the instance does
+// not know its location, as in the older harness.
+const startInstance = async (
+  options?: unknown,
+  location?: { directory: string },
+  host?: HostOverrides,
+) => {
   const hooks = new Map<string, HookHandler>();
   const queue = createEventQueue();
   const registration = { dispose: () => Promise.resolve() };
   const context = Schema.decodeUnknownSync(SetupContextSchema)({
     app: { version: "2.0.4" },
     ...(options === undefined ? {} : { options }),
+    ...(location === undefined ? {} : { location }),
     session: {
       hook: (name: string, handler: HookHandler) => {
         hooks.set(`session.${name}`, handler);
         return Promise.resolve(registration);
       },
-      get: ({ sessionID }: { sessionID: string }) =>
-        Promise.resolve({
-          id: sessionID,
-          parentID: SESSION_PARENTS.get(sessionID),
-        }),
+      get:
+        host?.getSession ??
+        (({ sessionID }: { sessionID: string }) =>
+          Promise.resolve({
+            id: sessionID,
+            parentID: SESSION_PARENTS.get(sessionID),
+          })),
     },
     tool: {
       hook: (name: string, handler: HookHandler) => {
@@ -253,10 +281,13 @@ const startInstance = async (options?: unknown) => {
     },
     event: { subscribe: queue.subscribe },
     storage: {
-      get: (key: string) => Promise.resolve(stored.get(key)),
-      set: (key: string, value: unknown) => {
+      get: async (key: string) => {
+        await host?.beforeStorage?.("get", key);
+        return stored.get(key);
+      },
+      set: async (key: string, value: unknown) => {
+        await host?.beforeStorage?.("set", key);
         stored.set(key, structuredClone(value));
-        return Promise.resolve();
       },
       remove: (key: string) => {
         stored.delete(key);
@@ -296,8 +327,15 @@ const startInstance = async (options?: unknown) => {
     queue.push(event);
     await queue.idle();
   };
+  // Delivers an event without waiting for the plugin to process it.
+  const send = (event: unknown) => {
+    queue.push(event);
+  };
 
-  return { hook, emit, dispose };
+  // Resolves once the plugin's loop has processed everything sent.
+  const idle = () => queue.idle();
+
+  return { hook, emit, send, idle, dispose };
 };
 
 type Instance = Awaited<ReturnType<typeof startInstance>>;
@@ -345,19 +383,21 @@ const context = (instance: Instance, input: GenerationInput) =>
     options: {},
   });
 
+const stepStartedEvent = (input: GenerationInput) => ({
+  type: "session.step.started",
+  id: `${input.messageID}-started`,
+  created: Date.now(),
+  data: {
+    sessionID: input.sessionID,
+    assistantMessageID: input.messageID,
+    agent: input.agent ?? "reviewer",
+    model,
+    snapshot: "snapshot",
+  },
+});
+
 const stepStarted = (instance: Instance, input: GenerationInput) =>
-  instance.emit({
-    type: "session.step.started",
-    id: `${input.messageID}-started`,
-    created: Date.now(),
-    data: {
-      sessionID: input.sessionID,
-      assistantMessageID: input.messageID,
-      agent: input.agent ?? "reviewer",
-      model,
-      snapshot: "snapshot",
-    },
-  });
+  instance.emit(stepStartedEvent(input));
 
 const stepEnded = (instance: Instance, input: GenerationInput) =>
   instance.emit({
@@ -451,6 +491,11 @@ const exportedSpans = async (minimum: number): Promise<ExportedSpan[]> => {
   });
   return otlpSpans.map((span) => ({
     name: span.name,
+    traceId: span.traceId,
+    spanId: span.spanId,
+    ...(span.parentSpanId === undefined || span.parentSpanId === ""
+      ? {}
+      : { parentSpanId: span.parentSpanId }),
     attributes: Object.fromEntries(
       span.attributes.map(({ key, value }) => [key, attributeValue(value)]),
     ),
@@ -498,8 +543,10 @@ const pause = (milliseconds: number) =>
 // ready (two lists and three bodies).
 const startReady = async (
   options: unknown = { promptLinking: LINKING, promptVersions: PV },
+  location?: { directory: string },
+  host?: HostOverrides,
 ) => {
-  const instance = await startInstance(options);
+  const instance = await startInstance(options, location, host);
   await promptsSettled(5);
   return instance;
 };
@@ -531,8 +578,15 @@ beforeAll(async () => {
           ),
         );
       }
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end("{}");
+      const answer = () => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end("{}");
+      };
+      if (heldExports !== undefined && url.pathname.endsWith("/v1/traces")) {
+        heldExports.push(answer);
+        return;
+      }
+      answer();
     });
   });
   await new Promise<void>((resolve, reject) => {
@@ -562,6 +616,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   stored.clear();
+  heldExports = undefined;
   otlpSpans.length = 0;
   promptRequests = [];
   promptHandler = servePrompts;
@@ -1144,5 +1199,831 @@ describe("OpenCode 2 prompt versions", { concurrent: false }, () => {
       5,
     );
     expect(withVersions).toEqual(without);
+  });
+});
+
+const OPTIONS = { promptLinking: LINKING, promptVersions: PV };
+const A = { directory: "/a" };
+const B = { directory: "/b" };
+
+const flushed = async (client: {
+  forceFlush: Effect.Effect<void, unknown>;
+}) => {
+  await Effect.runPromise(client.forceFlush);
+  return exportedSpans(0);
+};
+
+const TurnMetadataSchema = Schema.fromJsonString(
+  Schema.Struct({
+    messageID: Schema.optional(Schema.String),
+    parentSessionID: Schema.optional(Schema.String),
+  }),
+);
+
+// The turns of one session, with their metadata.
+const turnsOf = (spans: readonly ExportedSpan[], sessionID: string) =>
+  spans
+    .filter(
+      (span) =>
+        span.name === "opencode.turn" &&
+        span.attributes["session.id"] === sessionID,
+    )
+    .map((span) => ({
+      ...span,
+      metadata: Schema.decodeUnknownSync(TurnMetadataSchema)(
+        span.attributes["langfuse.observation.metadata"],
+      ),
+    }));
+
+const moved = (sessionID: string, directory: string, seq: number) => ({
+  type: "session.moved",
+  id: `${sessionID}-moved-${seq.toString()}`,
+  created: Date.now(),
+  durable: { aggregateID: sessionID, seq, version: 1 },
+  data: { sessionID, location: { directory }, projectID: "project-1" },
+});
+
+const created = (sessionID: string, parentID: string) => ({
+  type: "session.created",
+  id: `${sessionID}-created`,
+  created: Date.now(),
+  data: { sessionID, parentID },
+});
+
+const deleted = (sessionID: string) => ({
+  type: "session.deleted",
+  id: `${sessionID}-deleted`,
+  created: Date.now(),
+  durable: { aggregateID: sessionID, seq: 99, version: 2 },
+  data: { sessionID },
+});
+
+// The stored parent-context keys of a session in the shared store.
+const storedKeys = (sessionID: string) =>
+  [...stored.keys()].filter((key) => key.includes(`/${sessionID}/`));
+
+// Holds the instance's storage operations of one kind until opened.
+const storageGate = (operation: "get" | "set") => {
+  const reached = Promise.withResolvers<undefined>();
+  const opened = Promise.withResolvers<undefined>();
+  return {
+    beforeStorage: (op: "get" | "set") => {
+      if (op !== operation) {
+        return Promise.resolve();
+      }
+      reached.resolve(undefined);
+      return opened.promise;
+    },
+    reached: reached.promise,
+    open: () => {
+      opened.resolve(undefined);
+    },
+  };
+};
+
+const hookAt = (
+  instance: Instance,
+  name: string,
+  sessionID: string,
+  id: string,
+) =>
+  instance.hook(name, {
+    sessionID,
+    messageID: `${sessionID}-assistant`,
+    id,
+    tool: "read",
+    input: { filePath: "README.md" },
+  });
+
+// The session lookup is unavailable, so a parent link can only come from a
+// fact the client kept or from `session.created`.
+const lookupUnavailable: HostOverrides = {
+  getSession: () => Promise.reject(new Error("lookup unavailable")),
+};
+
+describe("OpenCode 2 location disposal", { concurrent: false }, () => {
+  test("keeps another location's open turn and its history", async () => {
+    const client = await sourceClient();
+    const a = await startReady();
+    const b = await startInstance(OPTIONS);
+    const before = Date.now();
+    await userPrompt(b, "session-b", "session-b-user");
+    await runGeneration(b, {
+      sessionID: "session-b",
+      messageID: "session-b-assistant-1",
+    });
+
+    await a.dispose();
+    expect(named(await flushed(client), "opencode.turn")).toEqual([]);
+
+    // Attributed from the history determined before the disposal only.
+    emitTask("session-b", before);
+    expect(
+      named(await flushed(client), "opencode.task")[0]?.["langfuse.release"],
+    ).toBe("policy/AGENTS@7");
+
+    await runGeneration(b, {
+      sessionID: "session-b",
+      messageID: "session-b-assistant-2",
+    });
+    await finishSession(b, "session-b");
+    expect(named(await flushed(client), "opencode.turn")).toEqual([
+      expect.objectContaining({ "langfuse.release": "policy/AGENTS@7" }),
+    ]);
+  });
+
+  test("keeps the history of a finished session after its location is disposed", async () => {
+    const client = await sourceClient();
+    const a = await startReady();
+    const before = Date.now();
+    await oneTurn(a, { sessionID: "session-a" });
+    await a.dispose();
+
+    emitTask("session-a", before);
+    const task = named(await flushed(client), "opencode.task").at(0);
+    expect(task?.["langfuse.release"]).toBe("policy/AGENTS@7");
+  });
+
+  test("marks a task of a session without history unavailable", async () => {
+    const client = await sourceClient();
+    await startReady();
+
+    emitTask("session-unknown", Date.now());
+    const task = named(await flushed(client), "opencode.task").at(0);
+    expect(task?.["langfuse.release"]).toBeUndefined();
+    expect(task?.["langfuse.version"]).toBeUndefined();
+    expect(task?.[metadata("agentsMdStatus")]).toBe("unavailable");
+  });
+
+  test("ends and exports the open turn of a session it held", async () => {
+    const a = await startReady();
+    await userPrompt(a, "session-a", "session-a-user");
+    const input = { sessionID: "session-a", messageID: "session-a-assistant" };
+    await context(a, input);
+    await stepStarted(a, input);
+
+    await a.dispose();
+    const spans = await exportedSpans(3);
+    for (const name of ["opencode.generation", "opencode.turn"]) {
+      expect(named(spans, name)).toEqual([
+        expect.objectContaining({ "langfuse.release": "policy/AGENTS@7" }),
+      ]);
+    }
+  });
+
+  test("works with a shared client that has no session holds", async () => {
+    const client = await sourceClient();
+    Reflect.deleteProperty(client, SESSION_HOLDS);
+    const a = await startReady();
+    await oneTurn(a);
+    await userPrompt(a, "session-2", "session-2-user");
+
+    await expect(a.dispose()).resolves.toBeUndefined();
+    expect(named(await flushed(client), "opencode.turn")).toHaveLength(1);
+  });
+
+  test("keeps a child's parent link across a disposal", async () => {
+    const a = await startReady();
+    await oneTurn(a, { sessionID: "p" });
+    await a.emit(created("c", "p"));
+    await oneTurn(a, { sessionID: "c" });
+    await a.dispose();
+
+    // The lookup is unavailable to the new instance, so the link can only
+    // come from the fact kept across the disposal.
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const a2 = await startInstance(OPTIONS, undefined, lookupUnavailable);
+    await userPrompt(a2, "p", "p-user-2");
+    const parentStep = { sessionID: "p", messageID: "p-assistant-2" };
+    await context(a2, parentStep);
+    await stepStarted(a2, parentStep);
+    await userPrompt(a2, "c", "c-user-2");
+    await finishSession(a2, "c");
+    await finishSession(a2, "p");
+
+    const spans = await exportedSpans(8);
+    const child = turnsOf(spans, "c").find(
+      (turn) => turn.metadata.messageID === "c-user-2",
+    );
+    const parent = spans.find((span) => span.spanId === child?.parentSpanId);
+    expect(child?.metadata.parentSessionID).toBe("p");
+    expect(parent?.name).toBe("opencode.generation");
+    expect(parent?.attributes["session.id"]).toBe("p");
+    expect(parent?.traceId).toBe(child?.traceId);
+  });
+
+  test("ignores late events of an instance that no longer holds the session", async () => {
+    const client = await sourceClient();
+    const a = await startReady();
+    const b = await startInstance(OPTIONS);
+    await oneTurn(a, { sessionID: "session-s" });
+    await userPrompt(b, "session-s", "session-s-user-2");
+    await runGeneration(b, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-2",
+    });
+
+    await stepStarted(a, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-late",
+    });
+    await finishSession(a, "session-s");
+    expect(turnsOf(await flushed(client), "session-s")).toHaveLength(1);
+    await a.dispose();
+    expect(turnsOf(await flushed(client), "session-s")).toHaveLength(1);
+
+    await finishSession(b, "session-s");
+    const turns = turnsOf(await flushed(client), "session-s");
+    expect(turns).toHaveLength(2);
+    expect(
+      turns
+        .filter((turn) => turn.metadata.messageID === "session-s-user-2")
+        .map((turn) => turn.attributes["langfuse.release"]),
+    ).toEqual(["policy/AGENTS@7"]);
+  });
+
+  test("does nothing for a hook called after the disposal", async () => {
+    const client = await sourceClient();
+    const a = await startReady();
+    await a.dispose();
+
+    await userPrompt(a, "session-x", "session-x-user");
+    const spans = await flushed(client);
+    expect(named(spans, "opencode.message.user")).toEqual([]);
+    expect(named(spans, "opencode.turn")).toEqual([]);
+    expect(
+      client.debugSessionState("session-x", ["session-x-user"]),
+    ).toMatchObject({ entries: 0, holder: undefined });
+  });
+
+  test("keeps the hold at the moved-to location when an old hook runs late", async () => {
+    const client = await sourceClient();
+    const a = await startReady(OPTIONS, A);
+    const b = await startInstance(OPTIONS, B);
+    await userPrompt(a, "session-s", "session-s-user-1");
+    await runGeneration(a, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-1",
+    });
+    await a.emit(moved("session-s", "/b", 1));
+    await b.emit(moved("session-s", "/b", 1));
+
+    // The late hook's content is real, so it opens the turn; it does not
+    // take the session back, so A's late run event does not end that turn.
+    await userPrompt(a, "session-s", "session-s-user-2");
+    await finishSession(a, "session-s");
+    expect(
+      turnsOf(await flushed(client), "session-s").map(
+        (turn) => turn.metadata.messageID,
+      ),
+    ).toEqual(["session-s-user-1"]);
+    await runGeneration(b, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-2",
+    });
+    await a.dispose();
+    expect(
+      turnsOf(await flushed(client), "session-s").map(
+        (turn) => turn.metadata.messageID,
+      ),
+    ).toEqual(["session-s-user-1"]);
+
+    await finishSession(b, "session-s");
+    const spans = await flushed(client);
+    expect(
+      turnsOf(spans, "session-s").map((turn) => turn.metadata.messageID),
+    ).toEqual(["session-s-user-1", "session-s-user-2"]);
+    expect(named(spans, "opencode.generation")).toHaveLength(2);
+    expect(client.debugSessionState("session-s")).toMatchObject({
+      location: "/b",
+      holder: "/b",
+    });
+  });
+
+  test("ignores the old location's events once the move is recorded", async () => {
+    const client = await sourceClient();
+    const a = await startReady(OPTIONS, A);
+    const b = await startInstance(OPTIONS, B);
+    await userPrompt(a, "session-s", "session-s-user-1");
+    await runGeneration(a, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-1",
+    });
+    // A takes the hold back with a hook before anyone recorded the move.
+    await userPrompt(a, "session-s", "session-s-user-2");
+    await b.emit(moved("session-s", "/b", 1));
+
+    await finishSession(a, "session-s");
+    expect(
+      turnsOf(await flushed(client), "session-s").map(
+        (turn) => turn.metadata.messageID,
+      ),
+    ).toEqual(["session-s-user-1"]);
+
+    await runGeneration(b, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-2",
+    });
+    await finishSession(b, "session-s");
+    expect(
+      turnsOf(await flushed(client), "session-s").map(
+        (turn) => turn.metadata.messageID,
+      ),
+    ).toEqual(["session-s-user-1", "session-s-user-2"]);
+    expect(client.debugSessionState("session-s").holder).toBe("/b");
+  });
+
+  test("ignores an older move", async () => {
+    const client = await sourceClient();
+    const a = await startReady(OPTIONS, A);
+    const b = await startInstance(OPTIONS, B);
+    await userPrompt(a, "session-s", "session-s-user-1");
+    await runGeneration(a, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-1",
+    });
+    await a.emit(moved("session-s", "/b", 2));
+    await b.emit(moved("session-s", "/b", 2));
+    await userPrompt(b, "session-s", "session-s-user-2");
+    await runGeneration(b, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-2",
+    });
+
+    await a.emit(moved("session-s", "/a", 1));
+    await finishSession(a, "session-s");
+    expect(turnsOf(await flushed(client), "session-s")).toHaveLength(1);
+
+    await finishSession(b, "session-s");
+    expect(turnsOf(await flushed(client), "session-s")).toHaveLength(2);
+    expect(client.debugSessionState("session-s")).toMatchObject({
+      location: "/b",
+      holder: "/b",
+    });
+  });
+
+  test("records a late parent link of a session another location holds", async () => {
+    const client = await sourceClient();
+    const a = await startReady(OPTIONS, A);
+    // The lookup is unavailable to B, so the link can only come from the
+    // late `session.created`.
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const b = await startInstance(OPTIONS, B, lookupUnavailable);
+    await userPrompt(a, "p", "p-user-1");
+    await b.emit(moved("c", "/b", 1));
+    await userPrompt(b, "c", "c-user-1");
+    await a.emit(created("c", "p"));
+    const parentStep = { sessionID: "p", messageID: "p-assistant-1" };
+    await context(a, parentStep);
+    await stepStarted(a, parentStep);
+
+    await userPrompt(b, "c", "c-user-2");
+    await a.dispose();
+    await userPrompt(b, "c", "c-user-3");
+    await finishSession(b, "c");
+
+    const spans = await flushed(client);
+    const turns = turnsOf(spans, "c");
+    const second = turns.find((turn) => turn.metadata.messageID === "c-user-2");
+    const parent = spans.find((span) => span.spanId === second?.parentSpanId);
+    expect(second?.metadata.parentSessionID).toBe("p");
+    expect(parent?.name).toBe("opencode.generation");
+    expect(parent?.attributes["session.id"]).toBe("p");
+    expect(
+      turns.find((turn) => turn.metadata.messageID === "c-user-3")?.metadata
+        .parentSessionID,
+    ).toBe("p");
+  });
+
+  // A holds session-s at its recorded location /a. Its event loop waits on
+  // the flush after the run, the move to /b is queued behind it, and A's
+  // cleanup starts before the move is read, so the record stays /a.
+  const loseMoveInDisposal = async (client: {
+    forceFlush: Effect.Effect<void, unknown>;
+  }) => {
+    const a = await startReady(OPTIONS, A);
+    await a.emit(moved("session-s", "/a", 1));
+    await userPrompt(a, "session-s", "session-s-user-1");
+    await runGeneration(a, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-1",
+    });
+
+    heldExports = [];
+    a.send({
+      type: "session.execution.succeeded",
+      id: "session-s-done-1",
+      created: Date.now(),
+      data: { sessionID: "session-s" },
+    });
+    a.send(moved("session-s", "/b", 2));
+    await vi.waitFor(() => {
+      expect(heldExports?.length).toBeGreaterThan(0);
+    });
+    const disposing = a.dispose();
+    const held = heldExports;
+    heldExports = undefined;
+    for (const answer of held) {
+      answer();
+    }
+    await disposing;
+    await Effect.runPromise(client.forceFlush);
+  };
+
+  // B, started after the move, never receives it.
+  const runAtB = async () => {
+    const b = await startInstance(OPTIONS, B);
+    await userPrompt(b, "session-s", "session-s-user-2");
+    await runGeneration(b, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-2",
+    });
+    await finishSession(b, "session-s");
+  };
+
+  test("lets the moved-to location take a session whose move was lost in a disposal", async () => {
+    const client = await sourceClient();
+    await loseMoveInDisposal(client);
+    await runAtB();
+
+    const spans = await flushed(client);
+    expect(
+      turnsOf(spans, "session-s").map((turn) => turn.metadata.messageID),
+    ).toEqual(["session-s-user-1", "session-s-user-2"]);
+    expect(named(spans, "opencode.generation")).toHaveLength(2);
+    expect(client.debugSessionState("session-s").holder).toBe("/b");
+  });
+
+  test("lets the moved-to location take a lost move's session after the old location was re-created", async () => {
+    const client = await sourceClient();
+    await loseMoveInDisposal(client);
+    // The evicted location comes back right away (spec E6).
+    await startInstance(OPTIONS, A);
+    await runAtB();
+
+    const spans = await flushed(client);
+    expect(
+      turnsOf(spans, "session-s").map((turn) => turn.metadata.messageID),
+    ).toEqual(["session-s-user-1", "session-s-user-2"]);
+    expect(named(spans, "opencode.generation")).toHaveLength(2);
+    expect(client.debugSessionState("session-s").holder).toBe("/b");
+  });
+
+  test("lets the recorded location take back a session an old location took while nobody held it", async () => {
+    const client = await sourceClient();
+    const a = await startReady(OPTIONS, A);
+    const b = await startInstance(OPTIONS, B);
+    await userPrompt(a, "session-s", "session-s-user-1");
+    await runGeneration(a, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-1",
+    });
+    // Only A reads the move: A lets go of the session, and nobody holds it.
+    await a.emit(moved("session-s", "/b", 1));
+    expect(client.debugSessionState("session-s").holder).toBeUndefined();
+
+    // A late hook of A may take the unheld session.
+    await userPrompt(a, "session-s", "session-s-user-2");
+    expect(client.debugSessionState("session-s").holder).toBe("/a");
+
+    // B's hook at the recorded location takes it back; A's late events and
+    // its disposal no longer end B's turn.
+    await userPrompt(b, "session-s", "session-s-user-3");
+    expect(client.debugSessionState("session-s").holder).toBe("/b");
+    await runGeneration(b, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-3",
+    });
+    await stepStarted(a, {
+      sessionID: "session-s",
+      messageID: "session-s-assistant-late",
+    });
+    await finishSession(a, "session-s");
+    await a.dispose();
+    // Turns that end in the same flush may be exported in any order.
+    const turnIDs = async () =>
+      turnsOf(await flushed(client), "session-s")
+        .map((turn) => turn.metadata.messageID)
+        .sort();
+    expect(await turnIDs()).toEqual(["session-s-user-1", "session-s-user-2"]);
+
+    await finishSession(b, "session-s");
+    expect(await turnIDs()).toEqual([
+      "session-s-user-1",
+      "session-s-user-2",
+      "session-s-user-3",
+    ]);
+  });
+});
+
+const generationsOf = (spans: readonly ExportedSpan[], sessionID: string) =>
+  spans.filter(
+    (span) =>
+      span.name === "opencode.generation" &&
+      span.attributes["session.id"] === sessionID,
+  );
+
+// Since upstream v0.7.0 hooks and `session.step.started` wait on the host
+// (the session lookup, the stored parent contexts). Each test holds a
+// callback inside its wait, changes who may write to the session, and lets
+// the callback go on (design §11).
+describe("OpenCode 2 callbacks that wait", { concurrent: false }, () => {
+  test("does nothing for a hook whose parent lookup resolves after the disposal started", async () => {
+    const client = await sourceClient();
+    const lookup = Promise.withResolvers<{ id: string; parentID?: string }>();
+    const a = await startReady(OPTIONS, A, {
+      getSession: () => lookup.promise,
+    });
+    const prompted = a.hook("session.prompt", {
+      sessionID: "session-x",
+      messageID: "session-x-user",
+      prompt: { text: "Review the diff" },
+    });
+    await a.dispose();
+    lookup.resolve({ id: "session-x", parentID: "session-p" });
+    await prompted;
+
+    const spans = await flushed(client);
+    expect(
+      spans.filter((span) => span.attributes["session.id"] === "session-x"),
+    ).toEqual([]);
+    expect(
+      client.debugSessionState("session-x", ["session-x-user"]),
+    ).toMatchObject({ entries: 0, parent: undefined, holder: undefined });
+    expect(storedKeys("session-x")).toEqual([]);
+  });
+
+  test("does nothing for a hook whose parent lookup resolves after the session was deleted", async () => {
+    const client = await sourceClient();
+    const lookup = Promise.withResolvers<{ id: string; parentID?: string }>();
+    const a = await startReady(OPTIONS, A, {
+      getSession: () => lookup.promise,
+    });
+    const prompted = a.hook("session.prompt", {
+      sessionID: "session-d",
+      messageID: "session-d-user",
+      prompt: { text: "Review the diff" },
+    });
+    await a.emit(deleted("session-d"));
+    lookup.resolve({ id: "session-d", parentID: "session-p" });
+    await prompted;
+    await a.dispose();
+
+    const spans = await flushed(client);
+    expect(
+      spans.filter((span) => span.attributes["session.id"] === "session-d"),
+    ).toEqual([]);
+    expect(
+      client.debugSessionState("session-d", ["session-d-user"]),
+    ).toMatchObject({ entries: 0, parent: undefined, holder: undefined });
+    expect(storedKeys("session-d")).toEqual([]);
+  });
+
+  test("does nothing for a tool hook whose stored parent arrives after the disposal started", async () => {
+    const client = await sourceClient();
+    // B prompts session-y (its turn context is stored) and is disposed.
+    const b = await startReady(OPTIONS, B);
+    await userPrompt(b, "session-y", "session-y-user");
+    await b.dispose();
+    const gate = storageGate("get");
+    const a = await startReady(OPTIONS, A, {
+      beforeStorage: gate.beforeStorage,
+    });
+    const started = hookAt(a, "tool.execute.before", "session-y", "call-y");
+    await gate.reached;
+    await a.dispose();
+    gate.open();
+    await started;
+
+    expect(
+      client.debugSessionState("session-y", ["session-y-assistant", "call-y"]),
+    ).toMatchObject({ entries: 0, holder: undefined });
+  });
+
+  test("does nothing for a tool hook whose stored parent arrives after the session was deleted", async () => {
+    const client = await sourceClient();
+    const gate = storageGate("get");
+    const a = await startReady(OPTIONS, A, {
+      beforeStorage: gate.beforeStorage,
+    });
+    await userPrompt(a, "session-t", "session-t-user");
+    const started = hookAt(a, "tool.execute.before", "session-t", "call-t");
+    await gate.reached;
+    await a.emit(deleted("session-t"));
+    gate.open();
+    await started;
+    await a.dispose();
+
+    const spans = await flushed(client);
+    expect(
+      spans.filter(
+        (span) =>
+          span.name === "read" && span.attributes["session.id"] === "session-t",
+      ),
+    ).toEqual([]);
+    expect(
+      client.debugSessionState("session-t", ["session-t-assistant", "call-t"]),
+    ).toMatchObject({ entries: 0, holder: undefined });
+    expect(storedKeys("session-t")).toEqual([]);
+  });
+
+  test("a hook that resumes after the holder's release takes the session", async () => {
+    const client = await sourceClient();
+    const lookup = Promise.withResolvers<{ id: string; parentID?: string }>();
+    const a = await startReady(OPTIONS, A, {
+      getSession: () => lookup.promise,
+    });
+    const b = await startInstance(OPTIONS, B);
+    const prompted = a.hook("session.prompt", {
+      sessionID: "session-z",
+      messageID: "session-z-user-a",
+      prompt: { text: "Review the diff" },
+    });
+    await userPrompt(b, "session-z", "session-z-user-b");
+    await b.dispose();
+    lookup.resolve({ id: "session-z" });
+    await prompted;
+
+    expect(client.debugSessionState("session-z").holder).toBe("/a");
+    await a.dispose();
+    const spans = await flushed(client);
+    expect(
+      turnsOf(spans, "session-z")
+        .map((turn) => turn.metadata.messageID)
+        .sort(),
+    ).toEqual(["session-z-user-a", "session-z-user-b"]);
+    expect(
+      client.debugSessionState("session-z", ["session-z-user-a"]).entries,
+    ).toBe(0);
+  });
+
+  test.each<
+    [
+      string,
+      string,
+      (b: Instance, sessionID: string) => Promise<void>,
+      string | undefined,
+    ]
+  >([
+    [
+      "took the session with a hook",
+      "session-w1",
+      (b, s) => userPrompt(b, s, `${s}-user-b`),
+      "/b",
+    ],
+    // Nobody holds the session afterwards: an event that claimed again
+    // instead of verifying its hold would take it back.
+    [
+      "took the session and released it",
+      "session-w2",
+      async (b, s) => {
+        await userPrompt(b, s, `${s}-user-b`);
+        await b.dispose();
+      },
+      undefined,
+    ],
+    [
+      "deleted the session",
+      "session-w3",
+      (b, s) => b.emit(deleted(s)),
+      undefined,
+    ],
+  ])(
+    "drops the rest of an event that was waiting on storage when another instance %s",
+    async (_name, sessionID, act, holderAfter) => {
+      const client = await sourceClient();
+      const gate = storageGate("get");
+      const a = await startReady(OPTIONS, A, {
+        beforeStorage: gate.beforeStorage,
+      });
+      const b = await startInstance(OPTIONS, B);
+      await userPrompt(a, sessionID, `${sessionID}-user-a`);
+      a.send(
+        stepStartedEvent({ sessionID, messageID: `${sessionID}-assistant-a` }),
+      );
+      await gate.reached;
+      await act(b, sessionID);
+      gate.open();
+      await a.idle();
+
+      // The stale event neither took the session back nor wrote to it.
+      expect(client.debugSessionState(sessionID).holder).toBe(holderAfter);
+      await a.dispose();
+      await b.dispose(); // no-op when the case disposed it already
+      const spans = await flushed(client);
+      expect(generationsOf(spans, sessionID)).toEqual([]);
+      expect(
+        client.debugSessionState(sessionID, [`${sessionID}-assistant-a`]),
+      ).toMatchObject({ entries: 0, holder: undefined });
+    },
+  );
+
+  test("drops an event whose instance lost the session and took it back while the event waited", async () => {
+    const client = await sourceClient();
+    const gate = storageGate("get");
+    const a = await startReady(OPTIONS, A, {
+      beforeStorage: gate.beforeStorage,
+    });
+    const b = await startInstance(OPTIONS, B);
+    const s = "session-r";
+    await userPrompt(a, s, `${s}-user-1`);
+    a.send(stepStartedEvent({ sessionID: s, messageID: `${s}-assistant-1` }));
+    await gate.reached;
+    // While the old step waits: B takes the session and is disposed, then
+    // A takes it again with a new prompt and its context.
+    await userPrompt(b, s, `${s}-user-b`);
+    await b.dispose();
+    await userPrompt(a, s, `${s}-user-2`);
+    await context(a, { sessionID: s, messageID: `${s}-assistant-2` });
+    gate.open();
+    await a.idle();
+    await stepStarted(a, { sessionID: s, messageID: `${s}-assistant-2` });
+    await stepEnded(a, { sessionID: s, messageID: `${s}-assistant-2` });
+    await finishSession(a, s);
+    await a.dispose();
+
+    const spans = await flushed(client);
+    const generations = generationsOf(spans, s);
+    // Only the new step's generation, under the new turn, with the new
+    // turn's input.
+    expect(generations).toHaveLength(1);
+    expect(
+      typeof generations[0]?.attributes["langfuse.observation.input"],
+    ).toBe("string");
+    const second = turnsOf(spans, s).find(
+      (turn) => turn.metadata.messageID === `${s}-user-2`,
+    );
+    expect(generations[0]?.parentSpanId).toBe(second?.spanId);
+  });
+
+  test("finishes an event while its own instance's hooks run during the wait", async () => {
+    const client = await sourceClient();
+    const gate = storageGate("get");
+    const a = await startReady(OPTIONS, A, {
+      beforeStorage: gate.beforeStorage,
+    });
+    const s = "session-o";
+    await userPrompt(a, s, `${s}-user`);
+    a.send(stepStartedEvent({ sessionID: s, messageID: `${s}-assistant` }));
+    await gate.reached;
+    // The instance's own hook while the event waits: the same hold goes on.
+    await context(a, { sessionID: s, messageID: `${s}-assistant` });
+    gate.open();
+    await a.idle();
+    await stepEnded(a, { sessionID: s, messageID: `${s}-assistant` });
+    await finishSession(a, s);
+    await a.dispose();
+
+    const spans = await flushed(client);
+    const generations = generationsOf(spans, s);
+    expect(generations).toHaveLength(1);
+    expect(
+      typeof generations[0]?.attributes["langfuse.observation.input"],
+    ).toBe("string");
+  });
+
+  test("finishes an event that was waiting on storage when the disposal started", async () => {
+    const client = await sourceClient();
+    const gate = storageGate("get");
+    const a = await startReady(OPTIONS, A, {
+      beforeStorage: gate.beforeStorage,
+    });
+    await userPrompt(a, "session-v", "session-v-user");
+    a.send(
+      stepStartedEvent({
+        sessionID: "session-v",
+        messageID: "session-v-assistant",
+      }),
+    );
+    await gate.reached;
+    const disposing = a.dispose();
+    gate.open();
+    await disposing;
+
+    const spans = await flushed(client);
+    expect(generationsOf(spans, "session-v")).toHaveLength(1);
+    expect(turnsOf(spans, "session-v")).toHaveLength(1);
+    expect(
+      client.debugSessionState("session-v", ["session-v-assistant"]),
+    ).toMatchObject({ entries: 0, holder: undefined });
+  });
+
+  test("removes a parent context whose write lands after the session was deleted", async () => {
+    await sourceClient();
+    const gate = storageGate("set");
+    const a = await startReady(OPTIONS, A, {
+      beforeStorage: gate.beforeStorage,
+    });
+    const prompted = a.hook("session.prompt", {
+      sessionID: "session-u",
+      messageID: "session-u-user",
+      prompt: { text: "Review the diff" },
+    });
+    await gate.reached;
+    await a.emit(deleted("session-u"));
+    gate.open();
+    await prompted;
+
+    expect(storedKeys("session-u")).toEqual([]);
   });
 });

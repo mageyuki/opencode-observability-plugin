@@ -5,6 +5,7 @@ import { Effect, Schema } from "effect";
 import type { ToolDefinition } from "./langfuse.js";
 import { PROMPT_LINKING } from "./prompt-link.js";
 import { createLangfuseRuntime, decodePluginTags } from "./runtime.js";
+import { openSessionHolds } from "./session-holds.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 const SpanContextSchema = Schema.Struct({
@@ -23,6 +24,22 @@ const TraceContextSchema = Schema.fromJsonString(
 );
 const PLUGIN_ID = "langfuse.observability";
 const traceStoragePrefix = `${PLUGIN_ID}/tracing/${PLUGIN_VERSION}`;
+
+// The events of a run that this plugin applies; they come many times per
+// session and change its state (spec D3 R3).
+const RUN_EVENTS: ReadonlySet<string> = new Set([
+  "session.step.started",
+  "session.text.ended",
+  "session.reasoning.ended",
+  "session.tool.input.started",
+  "session.tool.called",
+  "session.step.ended",
+  "session.step.failed",
+  "session.retry.scheduled",
+  "session.execution.failed",
+  "session.execution.succeeded",
+  "session.execution.interrupted",
+]);
 
 function formatMessages(messages: SessionHooks["context"]["messages"]) {
   return messages.map((message) => ({
@@ -87,8 +104,48 @@ const LangfusePlugin = {
       Reflect.apply(promptLinking.register, promptLinking, [options]);
     }
 
+    // The sessions this instance holds in the shared client (spec D3). The
+    // location is read once: an older OpenCode or a test context may not have
+    // one, and a test context may throw from its getter.
+    const location = (() => {
+      try {
+        return Reflect.get(ctx, "location");
+      } catch {
+        return undefined;
+      }
+    })();
+    const holds = openSessionHolds(langfuse, location);
+    // Set first thing on disposal: OpenCode may still call a hook it took
+    // before the hook was disposed, and the event loop may still deliver an
+    // event. Hooks and run events do nothing afterwards; the one-time
+    // session facts are still recorded while the loop drains (spec D3 R1,
+    // rev5).
+    const instance = { disposed: false };
+    // Since upstream v0.7.0 callbacks wait on OpenCode, so each one checks
+    // again in the same synchronous step as its writes (design §11).
+    // A hook writes while its instance is live and the session is not
+    // deleted, whoever holds the session (R1, R2, R4) ...
+    const hookMayWrite = (sessionID: string) =>
+      !instance.disposed && holds?.gone(sessionID) !== true;
+    // ... and takes the hold in the step that writes, if the session is at
+    // this location (R2, design §11 L2).
+    const admitHook = (sessionID: string) => {
+      if (!hookMayWrite(sessionID)) {
+        return false;
+      }
+      holds?.hook(sessionID);
+      return true;
+    };
+    // A run event admitted by R3 goes on after a wait only while the hold
+    // that admitted it lasts; it does not claim again (design §11 L3).
+    const stillAdmitted = (
+      sessionID: string,
+      grant: ReturnType<NonNullable<typeof holds>["grant"]>,
+    ) => holds === undefined || holds.current(sessionID, grant);
+
     // Storage survives plugin replacement; live spans and event subscriptions do not.
-    const restoreTraceContext = async (
+    // Reads a stored parent context; it writes nothing (design §11 L1).
+    const readTraceContext = async (
       sessionID: string,
       messageID: string | undefined,
     ) => {
@@ -98,17 +155,24 @@ const LangfusePlugin = {
         const stored = await ctx.storage.get(
           `${traceStoragePrefix}/${sessionID}/${key}`,
         );
-        if (stored !== undefined) {
-          langfuse.restoreTraceContext({
-            sessionID,
-            messageID,
-            context: Schema.decodeUnknownSync(TraceContextSchema)(stored),
-          });
-        }
+        return stored === undefined
+          ? undefined
+          : Schema.decodeUnknownSync(TraceContextSchema)(stored);
       } catch (error) {
         console.warn(
           `Langfuse parent context restore failed: ${String(error)}`,
         );
+        return undefined;
+      }
+    };
+    // Applies a context that was read, in the caller's write step.
+    const applyTraceContext = (
+      sessionID: string,
+      messageID: string | undefined,
+      context: Awaited<ReturnType<typeof readTraceContext>>,
+    ) => {
+      if (context !== undefined) {
+        langfuse.restoreTraceContext({ sessionID, messageID, context });
       }
     };
     const persistTraceContext = async (
@@ -116,14 +180,20 @@ const LangfusePlugin = {
       messageID: string | undefined,
     ) => {
       try {
-        const key =
-          messageID !== undefined ? `generation/${messageID}` : "turn";
+        const key = `${traceStoragePrefix}/${sessionID}/${
+          messageID !== undefined ? `generation/${messageID}` : "turn"
+        }`;
         const context = langfuse.getTraceContext(sessionID, messageID);
         if (context.turn || context.generation) {
           await ctx.storage.set(
-            `${traceStoragePrefix}/${sessionID}/${key}`,
+            key,
             Schema.encodeSync(TraceContextSchema)(context),
           );
+          // A deletion may have scanned the session's keys while this write
+          // was in flight (design §11 L5).
+          if (holds?.gone(sessionID) === true) {
+            await ctx.storage.remove(key);
+          }
         }
       } catch (error) {
         console.warn(
@@ -150,22 +220,33 @@ const LangfusePlugin = {
 
     registrations.push(
       await ctx.session.hook("prompt", async (input) => {
+        if (!hookMayWrite(input.sessionID)) {
+          return;
+        }
         // OpenCode can prompt a child session before session.created reaches the event loop.
+        let session: Awaited<ReturnType<typeof ctx.session.get>> | undefined;
         if (!resolvedSessionParents.has(input.sessionID)) {
           try {
-            const session = await ctx.session.get({
+            session = await ctx.session.get({
               sessionID: input.sessionID,
             });
-            langfuse.rememberSessionParent({
-              sessionID: input.sessionID,
-              parentSessionID: session.parentID,
-            });
-            resolvedSessionParents.add(input.sessionID);
           } catch (error) {
             console.warn(
               `Langfuse session parent lookup failed: ${String(error)}`,
             );
           }
+        }
+        // The looked-up parent is written with the prompt, or not at all
+        // (design §11 L2).
+        if (!admitHook(input.sessionID)) {
+          return;
+        }
+        if (session !== undefined) {
+          langfuse.rememberSessionParent({
+            sessionID: input.sessionID,
+            parentSessionID: session.parentID,
+          });
+          resolvedSessionParents.add(input.sessionID);
         }
         userMessageIDs.set(input.sessionID, input.messageID);
         langfuse.traceUserPrompt({
@@ -190,6 +271,9 @@ const LangfusePlugin = {
 
     registrations.push(
       await ctx.session.hook("context", (input) => {
+        if (!admitHook(input.sessionID)) {
+          return;
+        }
         const tools: ToolDefinition[] = Object.entries(input.tools).map(
           ([name, tool]) => ({
             name,
@@ -207,8 +291,19 @@ const LangfusePlugin = {
 
     registrations.push(
       await ctx.tool.hook("execute.before", async (input) => {
-        await restoreTraceContext(input.sessionID, input.messageID);
-        await restoreTraceContext(input.sessionID, undefined);
+        if (!hookMayWrite(input.sessionID)) {
+          return;
+        }
+        const generation = await readTraceContext(
+          input.sessionID,
+          input.messageID,
+        );
+        const turn = await readTraceContext(input.sessionID, undefined);
+        if (!admitHook(input.sessionID)) {
+          return;
+        }
+        applyTraceContext(input.sessionID, input.messageID, generation);
+        applyTraceContext(input.sessionID, undefined, turn);
         const content = generationDetails.get(input.messageID)?.content;
         if (
           content &&
@@ -248,8 +343,19 @@ const LangfusePlugin = {
 
     registrations.push(
       await ctx.tool.hook("execute.after", async (input) => {
-        await restoreTraceContext(input.sessionID, input.messageID);
-        await restoreTraceContext(input.sessionID, undefined);
+        if (!hookMayWrite(input.sessionID)) {
+          return;
+        }
+        const generation = await readTraceContext(
+          input.sessionID,
+          input.messageID,
+        );
+        const turn = await readTraceContext(input.sessionID, undefined);
+        if (!admitHook(input.sessionID)) {
+          return;
+        }
+        applyTraceContext(input.sessionID, input.messageID, generation);
+        applyTraceContext(input.sessionID, undefined, turn);
         if (input.status === "error") {
           langfuse.traceToolError({
             sessionID: input.sessionID,
@@ -288,16 +394,94 @@ const LangfusePlugin = {
         for await (const event of ctx.event.subscribe({
           signal: abort.signal,
         })) {
+          // Facts that are told once are recorded whoever holds the session,
+          // also after the disposal started; they do not end or change any
+          // observation (spec D3 F, R4). A deleted session takes none
+          // (design §11 L4).
           if (event.type === "session.created") {
-            langfuse.rememberSessionParent({
-              sessionID: event.data.sessionID,
-              parentSessionID: event.data.parentID,
-            });
-            resolvedSessionParents.add(event.data.sessionID);
+            if (holds?.gone(event.data.sessionID) !== true) {
+              langfuse.rememberSessionParent({
+                sessionID: event.data.sessionID,
+                parentSessionID: event.data.parentID,
+              });
+              resolvedSessionParents.add(event.data.sessionID);
+            }
+            continue;
+          }
+
+          if (event.type === "session.moved") {
+            // Moves of a session are ordered by their durable sequence; read
+            // loosely so that an event without one cannot end this loop.
+            const durable: unknown = Reflect.get(event, "durable");
+            const seq: unknown =
+              typeof durable === "object" && durable !== null
+                ? Reflect.get(durable, "seq")
+                : undefined;
+            holds?.moved(
+              event.data.sessionID,
+              Reflect.get(event.data, "location"),
+              typeof seq === "number" ? seq : event.created,
+            );
+            continue;
+          }
+
+          if (event.type === "session.deleted") {
+            // Marks the session deleted for every instance first, then
+            // forgets it (R4, design §11 L4).
+            if (holds === undefined) {
+              langfuse.clearSessionTraceState(event.data.sessionID);
+            } else {
+              holds.deleted(event.data.sessionID);
+            }
+            resolvedSessionParents.delete(event.data.sessionID);
+            try {
+              let after: string | undefined;
+              do {
+                const page = await ctx.storage.scan({
+                  prefix: `${traceStoragePrefix}/${event.data.sessionID}/`,
+                  ...(after !== undefined ? { after } : {}),
+                });
+                await Promise.all(
+                  page.entries.map(({ key }) => ctx.storage.remove(key)),
+                );
+                after = page.next;
+              } while (after !== undefined);
+            } catch (error) {
+              console.warn(
+                `Langfuse parent context cleanup failed: ${String(error)}`,
+              );
+            }
+            continue;
+          }
+
+          // Any other event changes the session's state only on the instance
+          // that holds it; a late event of an instance the session left is
+          // dropped (R3).
+          if (
+            instance.disposed ||
+            !RUN_EVENTS.has(event.type) ||
+            ("sessionID" in event.data &&
+              typeof event.data.sessionID === "string" &&
+              holds?.event(event.data.sessionID) === false)
+          ) {
+            continue;
           }
 
           if (event.type === "session.step.started") {
-            await restoreTraceContext(event.data.sessionID, undefined);
+            // The hold that admitted this event: read in the gate's
+            // synchronous step, before the first wait (no `await` may come
+            // between the gate and this line).
+            const grant = holds?.grant(event.data.sessionID);
+            const turn = await readTraceContext(
+              event.data.sessionID,
+              undefined,
+            );
+            // While this waited the session may have been taken, released,
+            // deleted, moved away, or lost and taken again (design §11 L3).
+            if (!stillAdmitted(event.data.sessionID, grant)) {
+              continue;
+            }
+            applyTraceContext(event.data.sessionID, undefined, turn);
             generationDetails.set(event.data.assistantMessageID, {
               sessionID: event.data.sessionID,
               agent: event.data.agent,
@@ -447,28 +631,6 @@ const LangfusePlugin = {
             }
             await Effect.runPromise(langfuse.forceFlush);
           }
-
-          if (event.type === "session.deleted") {
-            langfuse.clearSessionTraceState(event.data.sessionID);
-            resolvedSessionParents.delete(event.data.sessionID);
-            try {
-              let after: string | undefined;
-              do {
-                const page = await ctx.storage.scan({
-                  prefix: `${traceStoragePrefix}/${event.data.sessionID}/`,
-                  ...(after !== undefined ? { after } : {}),
-                });
-                await Promise.all(
-                  page.entries.map(({ key }) => ctx.storage.remove(key)),
-                );
-                after = page.next;
-              } while (after !== undefined);
-            } catch (error) {
-              console.warn(
-                `Langfuse parent context cleanup failed: ${String(error)}`,
-              );
-            }
-          }
         }
       } catch (error) {
         if (!abort.signal.aborted) {
@@ -478,15 +640,19 @@ const LangfusePlugin = {
     })();
 
     return async () => {
+      instance.disposed = true;
+      holds?.close();
       abort.abort();
+      // Hooks are not awaited: a hook may be waiting on the host that is
+      // being disposed, and it does nothing when it resumes (design §11 L2).
       await Promise.all(
         registrations.map((registration) => registration.dispose()),
       );
       await events;
-      langfuse.endActiveToolObservations();
-      langfuse.endActiveGenerationSteps();
-      langfuse.endActiveTurnObservations();
-      langfuse.clearTraceState();
+      // Ends and forgets only the sessions this instance holds: the client is
+      // shared with the instances of other locations (spec D4). A client
+      // without holds is only flushed (D7).
+      holds?.release();
       // The tracer provider is process-wide and cannot be registered twice,
       // so an instance disposal must not tear it down (see runtime.ts).
       await Effect.runPromise(langfuse.forceFlush);
