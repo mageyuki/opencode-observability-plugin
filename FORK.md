@@ -102,9 +102,12 @@ spans as upstream `v0.7.0` in a process with one location; only the
 `langfuse.plugin.version` attribute differs. With several locations, the
 disposal of one location does not end the observations of sessions at other
 locations, which upstream does (change set 5). In any process, a hook or event
-that arrives after its session was deleted, or that resumes after its
-instance's disposal started, writes nothing (change set 5); upstream can still
-start observations for it. The plugin id (`langfuse.observability`), the tracer
+that arrives after its session was deleted writes nothing. A hook that resumes
+after its instance's disposal started writes nothing, and an event arriving
+after disposal started is ignored; upstream can still start observations in
+these cases (change set 5). An event already admitted before disposal started
+can finish while the same hold lasts without interruption; releasing the hold
+ends that permission. The plugin id (`langfuse.observability`), the tracer
 scope (`opencode-langfuse-plugin`), the entrypoints (`.`, `./v1`, `./v2`) and
 the span processors are unchanged.
 

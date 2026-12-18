@@ -172,7 +172,13 @@ const LangfusePlugin = {
       context: Awaited<ReturnType<typeof readTraceContext>>,
     ) => {
       if (context !== undefined) {
-        langfuse.restoreTraceContext({ sessionID, messageID, context });
+        try {
+          langfuse.restoreTraceContext({ sessionID, messageID, context });
+        } catch (error) {
+          console.warn(
+            `Langfuse parent context restore failed: ${String(error)}`,
+          );
+        }
       }
     };
     const persistTraceContext = async (
