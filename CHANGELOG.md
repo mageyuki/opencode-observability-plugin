@@ -4,6 +4,32 @@ This changelog covers the unofficial `@mageyuki/opencode-observability-plugin`
 fork. For upstream changes see the
 [upstream releases](https://github.com/langfuse/opencode-observability-plugin/releases).
 
+## 0.7.0-mageyuki.2
+
+Based on upstream `v0.7.0` (`e7596bd8b15596eb1ce8c443059fbc0920abdbd4`).
+
+### Fixed
+
+- Compatibility with consumers that find the plugin through the global
+  OpenTelemetry API. `0.7.0-mageyuki.1` followed upstream `v0.7.0` and never
+  registered the plugin's tracer provider globally, so `evaluation-grains`'
+  route check failed and its evaluation tasks were no longer sent. The plugin
+  now registers its tracer provider as the global OpenTelemetry tracer
+  provider when the process has none at the moment the plugin creates its
+  client. The route check passes again, and spans started on the provider
+  under the plugin's tracer scope (such as evaluation tasks) are exported and
+  stamped with prompt versions again.
+- When a global tracer provider is already registered (for example by the
+  host), nothing changes from `0.7.0-mageyuki.1` and upstream `v0.7.0`: the
+  plugin leaves that provider in place, does not try to register, and exports
+  its own telemetry independently. Consumers of the global API do not find
+  the plugin in that case.
+- Only the tracer provider is registered; the global context manager and
+  propagator are left as they are. A component that registers its own global
+  tracer provider after the plugin has taken the place is rejected by
+  OpenTelemetry. See
+  [FORK.md](./FORK.md#global-tracer-provider).
+
 ## 0.7.0-mageyuki.1
 
 Based on upstream `v0.7.0` (`e7596bd8b15596eb1ce8c443059fbc0920abdbd4`).
