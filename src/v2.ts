@@ -3,6 +3,7 @@ import type { SessionHooks } from "@opencode/plugin/promise/session";
 import { Effect, Schema } from "effect";
 
 import type { ToolDefinition } from "./langfuse.js";
+import { PROMPT_LINKING } from "./prompt-link.js";
 import { createLangfuseRuntime, decodePluginTags } from "./runtime.js";
 import { PLUGIN_VERSION } from "./version.js";
 
@@ -71,6 +72,19 @@ const LangfusePlugin = {
     );
     if (!langfuse) {
       return;
+    }
+
+    // Only a client built by this package carries the marker; a client that
+    // another build already shares in this process is used without linking.
+    const promptLinking: unknown = Reflect.get(langfuse, PROMPT_LINKING);
+    const options: unknown = ctx.options;
+    if (
+      typeof promptLinking === "object" &&
+      promptLinking !== null &&
+      "register" in promptLinking &&
+      typeof promptLinking.register === "function"
+    ) {
+      Reflect.apply(promptLinking.register, promptLinking, [options]);
     }
 
     // Storage survives plugin replacement; live spans and event subscriptions do not.
