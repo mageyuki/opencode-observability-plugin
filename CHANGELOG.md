@@ -16,7 +16,7 @@ Based on upstream `v0.7.0` (`e7596bd8b15596eb1ce8c443059fbc0920abdbd4`).
   route check failed and its evaluation tasks were no longer sent. The plugin
   now registers its tracer provider as the global OpenTelemetry tracer
   provider when the process has none at the moment the plugin creates its
-  client. The route check passes again, and spans started on the provider
+  client. When route verification succeeds, spans started on the provider
   under the plugin's tracer scope (such as evaluation tasks) are exported and
   stamped with prompt versions again.
 - When a global tracer provider is already registered (for example by the
@@ -27,8 +27,12 @@ Based on upstream `v0.7.0` (`e7596bd8b15596eb1ce8c443059fbc0920abdbd4`).
 - Only the tracer provider is registered; the global context manager and
   propagator are left as they are. A component that registers its own global
   tracer provider after the plugin has taken the place is rejected by
-  OpenTelemetry. See
-  [FORK.md](./FORK.md#global-tracer-provider).
+  OpenTelemetry.
+- Route verification still requires a matching Langfuse destination and
+  environment and 3–5 span processors. A pre-existing global OpenTelemetry
+  API registry with a different `@opentelemetry/api` 1.x patch version
+  prevents the plugin from registering its provider. See
+  [FORK.md](./FORK.md#global-tracer-provider) for both limits.
 
 ## 0.7.0-mageyuki.1
 

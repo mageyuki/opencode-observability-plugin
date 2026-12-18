@@ -1311,17 +1311,20 @@ const createIdlePluginContext = () =>
 test("registers its tracer provider globally with the route evaluation-grains verifies when no global provider exists", async () => {
   const { spans, collectorErrors } = await createCollector();
   expect(globalTraceRegistration()).toBeUndefined();
+  const registryKey = Symbol.for("opentelemetry.js.api.1");
+  const registryBefore = readProperty(globalThis, registryKey);
+  const contextBefore = readProperty(registryBefore, "context");
+  const propagationBefore = readProperty(registryBefore, "propagation");
 
   const cleanup = await LangfusePlugin.setup(createIdlePluginContext());
 
+  const registryAfter = readProperty(globalThis, registryKey);
+  expect(readProperty(registryAfter, "context")).toBe(contextBefore);
+  expect(readProperty(registryAfter, "propagation")).toBe(propagationBefore);
+
   // The checks of evaluation-grains' verifyRoute, which reads the global
   // OpenTelemetry registry instead of importing the plugin.
-  expect(
-    readProperty(
-      readProperty(globalThis, Symbol.for("opentelemetry.js.api.1")),
-      "version",
-    ),
-  ).toMatch(/^1\./);
+  expect(readProperty(registryAfter, "version")).toMatch(/^1\./);
   const provider = callMethod(globalTraceRegistration(), "getDelegate");
   expect(classNameOf(provider)).toBe("NodeTracerProvider");
   const processors: unknown = readProperty(
@@ -1383,6 +1386,12 @@ test("registers its tracer provider globally with the route evaluation-grains ve
   });
   expect(callMethod(span, "isRecording")).toBe(true);
   callMethod(span, "end");
+  const otherTracer = callMethod(provider, "getTracer", "other-scope");
+  const otherSpan = callMethod(otherTracer, "startSpan", "other", {
+    root: true,
+  });
+  expect(callMethod(otherSpan, "isRecording")).toBe(true);
+  callMethod(otherSpan, "end");
   await cleanup?.();
 
   expect(collectorErrors).toEqual([]);

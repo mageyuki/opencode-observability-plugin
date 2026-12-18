@@ -133,9 +133,9 @@ none at the moment the plugin creates its client (once per process, at the
 first plugin instance). `0.7.0-mageyuki.1` never registered it.
 
 - **No global tracer provider yet** (an OpenCode process where nothing else
-  sets one up). The plugin's provider becomes the global one. A consumer that
-  looks for it through the global OpenTelemetry API finds it, so
-  `evaluation-grains`' route check passes again. Spans started on it under the
+  sets one up). The plugin attempts to register its provider globally so
+  `evaluation-grains` can find it and verify the route, subject to the limits
+  below. Once registered, spans started on it under the
   plugin's tracer scope (`opencode-langfuse-plugin`), such as evaluation
   tasks, are exported to Langfuse and stamped with prompt versions like the
   plugin's own spans. Spans that other code starts through the global API
@@ -156,6 +156,18 @@ OpenTelemetry accepts one global tracer provider per process. If another
 component tries to register its own after the plugin has taken the place,
 OpenTelemetry rejects that later registration; a component that needs to be
 the global provider has to register before the plugin starts.
+
+- **Route verification.** Even after registration, `evaluation-grains`'
+  `verifyRoute` requires the plugin's Langfuse destination and environment to
+  match its configuration and the provider to have 3–5 span processors. In
+  OpenCode 2 the plugin starts with four (plugin version, OpenCode version,
+  Langfuse, and app-root). Setting both `userId` and nonempty `tags` adds two,
+  so verification fails with `route_unverified`.
+- **Registry version.** If another component initializes the global
+  OpenTelemetry API registry first (for example, by registering a global
+  context manager) with a different `@opentelemetry/api` 1.x patch version
+  than the plugin bundles, OpenTelemetry refuses the plugin's tracer
+  registration and the route remains unverified.
 
 ## Operational limits of prompt linking
 
