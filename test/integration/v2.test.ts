@@ -2,8 +2,8 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { gunzipSync } from "node:zlib";
 
-import CombinedPlugin from "@langfuse/opencode-observability-plugin";
-import LangfusePlugin from "@langfuse/opencode-observability-plugin/v2";
+import CombinedPlugin from "@mageyuki/opencode-observability-plugin";
+import LangfusePlugin from "@mageyuki/opencode-observability-plugin/v2";
 import { Agent, Model, Provider } from "@opencode/plugin";
 import type { Hooks } from "@opencode/plugin/promise/registration";
 import type { SessionHooks as SessionHookInputs } from "@opencode/plugin/promise/session";
