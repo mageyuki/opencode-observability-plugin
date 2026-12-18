@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib";
 
 import { context, trace } from "@opentelemetry/api";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
-import LangfusePlugin from "@langfuse/opencode-observability-plugin/v1";
+import LangfusePlugin from "@mageyuki/opencode-observability-plugin/v1";
 import { Schema } from "effect";
 import {
   afterAll,

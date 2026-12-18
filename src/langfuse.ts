@@ -13,6 +13,29 @@ import {
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import { Context as EffectContext, Effect } from "effect";
 
+import {
+  PROMPT_LINKING,
+  PromptLinking,
+  type PromptLinkResult,
+} from "./prompt-link.js";
+import { SessionVersionHistory } from "./prompt-version-history.js";
+import {
+  addToPromptVersionSummary,
+  buildPromptVersionValue,
+  combinePromptVersionValues,
+  emptyPromptVersionSummary,
+  instructionChanged,
+  promptVersionAttributes,
+  promptVersionStamp,
+  promptVersionSummaryValue,
+  scanInstruction,
+  unavailablePromptVersionAttributes,
+  type AgentsMdResult,
+  type InstructionScan,
+  type PromptVersionsConfig,
+  type TurnPromptVersionSummary,
+} from "./prompt-versions.js";
+import { SESSION_HOLDS, SessionHoldTable } from "./session-holds.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 // Parent spans stay local to the plugin, even when the host has its own provider.
@@ -31,27 +54,136 @@ function getCostAttributes(cost: number) {
   return {};
 }
 
+// The same bound as the version history's sessions (spec D5).
+const MAX_SESSION_PARENTS = 2000;
+
 export class LangfuseClient {
   readonly baseUrl: string;
   readonly forceFlush: Effect.Effect<void, unknown>;
+  // Plugin instances reach prompt linking through this marker only, so a
+  // client created by another build of the plugin is never asked to link.
+  readonly [PROMPT_LINKING]: PromptLinking;
+  // Which plugin instance holds a session; a client of another build has
+  // none (spec D3, D7).
+  readonly [SESSION_HOLDS]: SessionHoldTable;
   private readonly traceState: LangfuseTraceState;
   private readonly assistantParents = new Map<
     string,
     { sessionID: string; parentID: string }
   >();
+  private readonly promptLinking: PromptLinking;
+  private readonly versionHistory: SessionVersionHistory;
+  private readonly promptVersionFault: (error: unknown) => void;
+  // Prompt version state of the open turns, by turn span ID. Constant size
+  // per turn; deleted when the turn is finalized or its session is cleared.
+  private readonly turnVersionSummaries = new Map<string, TurnVersionState>();
+  private readonly stampedTurnSpans = new WeakSet<ApiSpan>();
+  // The message, call, event and reasoning keys each session added to the
+  // trace state, so that forgetting a session reaches them (spec D5).
+  private readonly sessionKeys = new Map<string, SessionKeys>();
 
   constructor(input: {
     baseUrl: string;
     traceState: LangfuseTraceState;
     forceFlush: Effect.Effect<void, unknown>;
+    promptLinking: PromptLinking;
+    versionHistory: SessionVersionHistory;
+    promptVersionFault: (error: unknown) => void;
   }) {
     this.baseUrl = input.baseUrl;
     this.traceState = input.traceState;
     this.forceFlush = input.forceFlush;
+    this.promptLinking = input.promptLinking;
+    this.versionHistory = input.versionHistory;
+    this.promptVersionFault = input.promptVersionFault;
+    this[PROMPT_LINKING] = input.promptLinking;
+    this[SESSION_HOLDS] = new SessionHoldTable({
+      end: (sessionID) => {
+        this.endActiveToolObservations(sessionID);
+        this.endActiveGenerationSteps(sessionID);
+        this.endActiveTurnObservations(sessionID);
+      },
+      forget: (sessionID, keepSessionFacts) => {
+        this.forgetSession(sessionID, { keepSessionFacts });
+      },
+    });
+  }
+
+  /** Test-only, read-only view of the prompt version state. */
+  debugPromptVersionState() {
+    return {
+      turnSummaries: this.turnVersionSummaries.size,
+      maxDistinctReleases: Array.from(
+        this.turnVersionSummaries.values(),
+      ).reduce((max, state) => Math.max(max, state.summary.releases.length), 0),
+      pending: (sessionID: string) =>
+        this.versionHistory.debugSize(sessionID).pending,
+    };
+  }
+
+  /**
+   * Test-only, read-only count of the state one session has in the client.
+   * `ids` are the message, call and event IDs the session used; they are
+   * looked up directly, independently of the client's own index.
+   */
+  debugSessionState(sessionID: string, ids: readonly string[] = []) {
+    const state = this.traceState;
+    const bySession = [
+      state.abortedSessions,
+      state.activeGenerationSteps,
+      state.generationParentSpans,
+      state.generationInputsBySession,
+      state.generationInputSnapshotsBySession,
+      state.latestTurnObservationsBySession,
+      state.sessionHistories,
+      state.pendingUserMessageIdsBySession,
+      this.sessionKeys,
+    ].filter((entries) => entries.has(sessionID)).length;
+    const byValue = [
+      ...state.activeToolObservations.values(),
+      ...state.activeGenerationStepsByMessageId.values(),
+      ...state.turnObservationsByMessageId.values(),
+      ...this.turnVersionSummaries.values(),
+      ...this.assistantParents.values(),
+      ...Array.from(state.assistantParts.values()).flatMap((parts) =>
+        Array.from(parts.values()),
+      ),
+    ].filter((entry) => entry.sessionID === sessionID).length;
+    const byID = ids.flatMap((id) =>
+      [
+        state.tracedMessageIds,
+        state.tracedGenerationIds,
+        state.tracedEventIds,
+        state.generationSpansByMessageId,
+        state.activeGenerationStepsByMessageId,
+        state.turnObservationsByMessageId,
+        state.assistantParts,
+        state.toolMessageIdsByCallId,
+        state.activeToolObservations,
+        state.finalizedToolCallIds,
+      ]
+        .filter((entries) => entries.has(id))
+        .concat(
+          state.tracedReasoningIds.has(`${sessionID}:${id}`)
+            ? [state.tracedReasoningIds]
+            : [],
+        ),
+    ).length;
+
+    return {
+      entries: bySession + byValue + byID,
+      historyRuns: this.versionHistory.debugSize(sessionID).runs,
+      parent: state.sessionParentIds.get(sessionID),
+      ...this[SESSION_HOLDS].debugSession(sessionID),
+    };
   }
 
   clearTraceState() {
     this.assistantParents.clear();
+    this.versionHistory.clear();
+    this.sessionKeys.clear();
+    this[SESSION_HOLDS].clear();
+    this.turnVersionSummaries.clear();
     this.traceState.assistantParts.clear();
     this.traceState.abortedSessions.clear();
     this.traceState.tracedEventIds.clear();
@@ -120,17 +252,93 @@ export class LangfuseClient {
           input.messageID,
           trace.wrapSpanContext(input.context.generation),
         );
+        // A restored context may be the only state of its message, so it is
+        // indexed like the keys the session added itself (spec D5).
+        this.indexKey(input.sessionID, "messages", input.messageID);
       }
     }
   }
 
+  // Clears what OpenCode 1 clears when a session goes idle; the
+  // deduplication sets of its message IDs stay (spec D5).
   clearSessionTraceState(sessionID: string) {
+    this.clearSessionMaps(sessionID, true);
+    this.sessionKeys.delete(sessionID);
+    this[SESSION_HOLDS].drop(sessionID, true);
+  }
+
+  /**
+   * Forgets everything the client keeps for a session. With
+   * `keepSessionFacts` (a disposal, spec D4), its version history, its link
+   * to its parent session and its current location stay, because they are
+   * still true when the session continues at another location.
+   */
+  forgetSession(sessionID: string, options: { keepSessionFacts: boolean }) {
+    this.clearSessionMaps(sessionID, !options.keepSessionFacts);
+    const state = this.traceState;
+    const keys = this.sessionKeys.get(sessionID);
+    this.sessionKeys.delete(sessionID);
+    for (const messageID of keys?.messages ?? []) {
+      state.tracedMessageIds.delete(messageID);
+      state.tracedGenerationIds.delete(messageID);
+      state.generationSpansByMessageId.delete(messageID);
+      state.activeGenerationStepsByMessageId.delete(messageID);
+      state.turnObservationsByMessageId.delete(messageID);
+      state.assistantParts.delete(messageID);
+    }
+    for (const callID of keys?.calls ?? []) {
+      state.toolMessageIdsByCallId.delete(callID);
+      state.activeToolObservations.delete(callID);
+      state.finalizedToolCallIds.delete(callID);
+    }
+    for (const eventID of keys?.events ?? []) {
+      state.tracedEventIds.delete(eventID);
+      state.tracedGenerationIds.delete(eventID);
+    }
+    for (const reasoningKey of keys?.reasoning ?? []) {
+      state.tracedReasoningIds.delete(reasoningKey);
+    }
+    for (const [callID, observation] of state.activeToolObservations) {
+      if (observation.sessionID === sessionID) {
+        state.activeToolObservations.delete(callID);
+      }
+    }
+    if (!options.keepSessionFacts) {
+      state.sessionParentIds.delete(sessionID);
+    }
+    this[SESSION_HOLDS].drop(sessionID, options.keepSessionFacts);
+  }
+
+  private indexKey(sessionID: string, kind: keyof SessionKeys, key: string) {
+    let keys = this.sessionKeys.get(sessionID);
+    if (keys === undefined) {
+      keys = {
+        messages: new Set(),
+        calls: new Set(),
+        events: new Set(),
+        reasoning: new Set(),
+      };
+      this.sessionKeys.set(sessionID, keys);
+    }
+    keys[kind].add(key);
+  }
+
+  private clearSessionMaps(sessionID: string, dropHistory: boolean) {
     for (const [messageID, parent] of this.assistantParents) {
       if (parent.sessionID === sessionID) {
         this.assistantParents.delete(messageID);
       }
     }
     const sessionMessageIds = new Set<string>();
+
+    if (dropHistory) {
+      this.versionHistory.drop(sessionID);
+    }
+    for (const [turnSpanID, state] of this.turnVersionSummaries) {
+      if (state.sessionID === sessionID) {
+        this.turnVersionSummaries.delete(turnSpanID);
+      }
+    }
 
     for (const [messageID, parts] of this.traceState.assistantParts) {
       if (
@@ -205,6 +413,7 @@ export class LangfuseClient {
       observation.span.end();
       this.traceState.activeToolObservations.delete(callID);
       this.traceState.finalizedToolCallIds.add(callID);
+      this.indexKey(observation.sessionID, "calls", callID);
       this.traceState.toolMessageIdsByCallId.delete(callID);
     }
   }
@@ -230,6 +439,7 @@ export class LangfuseClient {
         step.span.recordException({ message, name: error.name });
       }
 
+      this.finalizeGeneration(step);
       step.span.end();
     }
 
@@ -260,6 +470,7 @@ export class LangfuseClient {
         continue;
       }
 
+      this.finalizeTurn(observation);
       observation.span.end();
     }
 
@@ -283,10 +494,15 @@ export class LangfuseClient {
     parentSessionID?: string;
   }) {
     if (input.parentSessionID != null) {
-      this.traceState.sessionParentIds.set(
-        input.sessionID,
-        input.parentSessionID,
-      );
+      const parents = this.traceState.sessionParentIds;
+      parents.delete(input.sessionID);
+      parents.set(input.sessionID, input.parentSessionID);
+      for (const oldest of parents.keys()) {
+        if (parents.size <= MAX_SESSION_PARENTS) {
+          break;
+        }
+        parents.delete(oldest);
+      }
     } else {
       this.traceState.sessionParentIds.delete(input.sessionID);
     }
@@ -307,6 +523,7 @@ export class LangfuseClient {
     }
 
     this.traceState.tracedEventIds.add(input.id);
+    this.indexKey(input.sessionID, "events", input.id);
 
     const startEvent = () => {
       const span = this.traceState.tracer.startSpan(
@@ -362,6 +579,7 @@ export class LangfuseClient {
     }
 
     this.traceState.tracedReasoningIds.add(reasoningTraceKey);
+    this.indexKey(input.sessionID, "reasoning", reasoningTraceKey);
 
     if (input.messageID == null) {
       return;
@@ -370,6 +588,7 @@ export class LangfuseClient {
     const parts =
       this.traceState.assistantParts.get(input.messageID) ??
       new Map<string, MessagePart>();
+    this.indexKey(input.sessionID, "messages", input.messageID);
     parts.set(input.reasoningID, {
       id: input.reasoningID,
       sessionID: input.sessionID,
@@ -416,6 +635,9 @@ export class LangfuseClient {
     snapshot?: string;
   }) {
     const messageID = input.assistantMessageID;
+    if (messageID != null) {
+      this.indexKey(input.sessionID, "messages", messageID);
+    }
     const existingMessageStep =
       messageID != null
         ? this.traceState.activeGenerationStepsByMessageId.get(messageID)
@@ -442,6 +664,13 @@ export class LangfuseClient {
         },
         snapshot: input.snapshot ?? existingMessageStep.snapshot,
       };
+      const promptLink = this.judgePromptLink(
+        existingMessageStep.span,
+        updatedStep.promptLink,
+        updatedStep,
+        "start",
+      );
+      this.judgePromptVersion(updatedStep, "start");
 
       existingMessageStep.span.setAttribute(
         "langfuse.observation.model.name",
@@ -454,6 +683,7 @@ export class LangfuseClient {
           providerID: updatedStep.model.providerID,
           variant: updatedStep.model.variant,
           snapshot: updatedStep.snapshot,
+          ...promptLink,
         }),
       );
       this.traceState.activeGenerationStepsByMessageId.set(
@@ -480,6 +710,13 @@ export class LangfuseClient {
         },
         snapshot: input.snapshot ?? existingStep.snapshot,
       };
+      const promptLink = this.judgePromptLink(
+        existingStep.span,
+        updatedStep.promptLink,
+        input,
+        "start",
+      );
+      this.judgePromptVersion(updatedStep, "start");
 
       existingStep.span.setAttribute(
         "langfuse.observation.model.name",
@@ -492,6 +729,7 @@ export class LangfuseClient {
           providerID: input.model.providerID,
           variant: input.model.variant,
           snapshot: input.snapshot,
+          ...promptLink,
         }),
       );
       this.traceState.activeGenerationSteps.set(input.sessionID, updatedStep);
@@ -515,9 +753,17 @@ export class LangfuseClient {
       return;
     }
 
+    const stepPromptLink = this.capturePromptLink(input.sessionID);
+    const stepPromptVersion = this.capturePromptVersion(input.sessionID);
     const generationInput = this.consumeGenerationInput(
       input.sessionID,
       input.assistantMessageID,
+    );
+    const promptLink = this.judgePromptLink(
+      undefined,
+      stepPromptLink,
+      input,
+      "start",
     );
 
     this.withTurnParent(input.sessionID, undefined, () => {
@@ -538,21 +784,26 @@ export class LangfuseClient {
               providerID: input.model.providerID,
               variant: input.model.variant,
               snapshot: input.snapshot,
+              ...promptLink,
             }),
+            ...promptAttributes(stepPromptLink?.result),
           },
           startTime: new Date(input.started),
         },
         context.active(),
       );
 
-      this.traceState.activeGenerationSteps.set(input.sessionID, {
+      const newStep: ActiveGenerationStep = {
         sessionID: input.sessionID,
         messageID,
         agent: input.agent,
         model: input.model,
         span,
         snapshot: input.snapshot,
-      });
+        promptLink: stepPromptLink,
+        promptVersion: stepPromptVersion,
+      };
+      this.traceState.activeGenerationSteps.set(input.sessionID, newStep);
       if (messageID != null) {
         const step = this.traceState.activeGenerationSteps.get(input.sessionID);
         if (step) {
@@ -561,6 +812,8 @@ export class LangfuseClient {
         }
       }
       this.traceState.generationParentSpans.set(input.sessionID, span);
+      this.beginPromptVersion(newStep, undefined);
+      this.judgePromptVersion(newStep, "start");
     });
   }
 
@@ -634,6 +887,7 @@ export class LangfuseClient {
     );
 
     if (input.messageID != null) {
+      this.indexKey(input.sessionID, "messages", input.messageID);
       this.traceState.tracedMessageIds.add(input.messageID);
       this.traceState.pendingUserMessageIdsBySession.set(
         input.sessionID,
@@ -646,6 +900,7 @@ export class LangfuseClient {
     );
 
     if (previousTurn) {
+      this.finalizeTurn(previousTurn);
       previousTurn.span.end();
       this.traceState.latestTurnObservationsBySession.delete(input.sessionID);
     }
@@ -680,6 +935,7 @@ export class LangfuseClient {
       if (parentSpan) {
         span.setAttribute("langfuse.internal.is_app_root", false);
       }
+      this.openTurnVersion(input.sessionID, span);
 
       const observation = {
         span,
@@ -741,9 +997,11 @@ export class LangfuseClient {
 
     parts.set(part.id, part);
     this.traceState.assistantParts.set(part.messageID, parts);
+    this.indexKey(part.sessionID, "messages", part.messageID);
 
     if (part.type === "tool") {
       this.traceState.toolMessageIdsByCallId.set(part.callID, part.messageID);
+      this.indexKey(part.sessionID, "calls", part.callID);
     }
   }
 
@@ -755,6 +1013,8 @@ export class LangfuseClient {
     args: Record<string, unknown>;
   }) {
     this.traceState.toolMessageIdsByCallId.set(input.callID, input.messageID);
+    this.indexKey(input.sessionID, "calls", input.callID);
+    this.indexKey(input.sessionID, "messages", input.messageID);
 
     const parts =
       this.traceState.assistantParts.get(input.messageID) ??
@@ -801,6 +1061,7 @@ export class LangfuseClient {
     }
 
     this.traceState.tracedGenerationIds.add(input.messageID);
+    this.indexKey(input.sessionID, "messages", input.messageID);
     this.assistantParents.set(input.messageID, {
       sessionID: input.sessionID,
       parentID: input.parentID,
@@ -826,6 +1087,19 @@ export class LangfuseClient {
         : undefined);
 
     if (step) {
+      const promptLink = this.judgePromptLink(
+        step.span,
+        step.promptLink,
+        {
+          agent: input.agent ?? step.agent,
+          model: {
+            id: input.modelID,
+            providerID: input.providerID,
+            variant: step.model?.variant,
+          },
+        },
+        "end",
+      );
       step.span.setAttribute("langfuse.observation.model.name", input.modelID);
       step.span.setAttribute(
         "langfuse.observation.output",
@@ -856,6 +1130,7 @@ export class LangfuseClient {
           finish: input.finish,
           variant: step.model?.variant,
           snapshot: step.snapshot,
+          ...promptLink,
         }),
       );
 
@@ -863,6 +1138,7 @@ export class LangfuseClient {
         input.messageID,
         step.span,
       );
+      this.finalizeGeneration(step, input.agent ?? step.agent);
       step.span.end(new Date(input.completed));
       this.traceState.activeGenerationStepsByMessageId.delete(input.messageID);
 
@@ -877,9 +1153,20 @@ export class LangfuseClient {
       return;
     }
 
+    const stepPromptLink = this.capturePromptLink(input.sessionID);
+    const stepPromptVersion = this.capturePromptVersion(input.sessionID);
     const generationInput = this.consumeGenerationInput(
       input.sessionID,
       input.messageID,
+    );
+    const promptLink = this.judgePromptLink(
+      undefined,
+      stepPromptLink,
+      {
+        agent: input.agent,
+        model: { id: input.modelID, providerID: input.providerID },
+      },
+      "start",
     );
 
     this.withTurnParent(input.sessionID, input.parentID, () => {
@@ -916,12 +1203,27 @@ export class LangfuseClient {
               providerID: input.providerID,
               mode: input.mode,
               finish: input.finish,
+              ...promptLink,
             }),
+            ...promptAttributes(stepPromptLink?.result),
           },
           startTime: new Date(input.created),
         },
         context.active(),
       );
+
+      // Written after startSpan returned, so after every processor's onStart
+      // (LANGFUSE_RELEASE cannot override it), and determined once.
+      const oneShot = {
+        sessionID: input.sessionID,
+        span,
+        agent: input.agent,
+        model: { id: input.modelID, providerID: input.providerID },
+        promptLink: stepPromptLink,
+        promptVersion: stepPromptVersion,
+      };
+      this.beginPromptVersion(oneShot, input.parentID);
+      this.judgePromptVersion(oneShot, "end");
 
       this.traceState.generationParentSpans.set(input.sessionID, span);
       this.traceState.generationSpansByMessageId.set(input.messageID, span);
@@ -941,6 +1243,7 @@ export class LangfuseClient {
     }
 
     this.traceState.tracedGenerationIds.add(input.id);
+    this.indexKey(input.sessionID, "events", input.id);
 
     const activeStep = this.traceState.activeGenerationSteps.get(
       input.sessionID,
@@ -957,6 +1260,12 @@ export class LangfuseClient {
         : activeStep;
 
     if (step) {
+      const promptLink = this.judgePromptLink(
+        step.span,
+        step.promptLink,
+        step,
+        "end",
+      );
       step.span.setAttribute(
         "langfuse.observation.output",
         JSON.stringify({ error: input.error }),
@@ -968,6 +1277,7 @@ export class LangfuseClient {
           providerID: step.model?.providerID,
           variant: step.model?.variant,
           snapshot: step.snapshot,
+          ...promptLink,
         }),
       );
       step.span.setStatus({
@@ -975,6 +1285,7 @@ export class LangfuseClient {
         message: input.error.message,
       });
       step.span.recordException(input.error);
+      this.finalizeGeneration(step);
       step.span.end(new Date(input.completed));
       const messageID = input.assistantMessageID ?? step.messageID;
       if (messageID != null) {
@@ -1051,6 +1362,7 @@ export class LangfuseClient {
       }
     }
 
+    this.finalizeTurn(turn);
     turn.span.end();
 
     if (turn.messageID != null) {
@@ -1113,6 +1425,7 @@ export class LangfuseClient {
           sessionID: input.sessionID,
           tool: input.tool,
         });
+        this.indexKey(input.sessionID, "calls", input.callID);
       },
       messageID,
     );
@@ -1179,6 +1492,7 @@ export class LangfuseClient {
     });
     this.traceState.activeToolObservations.delete(input.callID);
     this.traceState.finalizedToolCallIds.add(input.callID);
+    this.indexKey(input.sessionID, "calls", input.callID);
   }
 
   traceToolError(input: {
@@ -1243,6 +1557,7 @@ export class LangfuseClient {
     });
     this.traceState.activeToolObservations.delete(input.callID);
     this.traceState.finalizedToolCallIds.add(input.callID);
+    this.indexKey(observation.sessionID, "calls", input.callID);
   }
 
   private ensureGenerationParent(sessionID: string) {
@@ -1258,6 +1573,8 @@ export class LangfuseClient {
     }
 
     this.withTurnParent(sessionID, undefined, () => {
+      const promptLink = this.capturePromptLink(sessionID);
+      const promptVersion = this.capturePromptVersion(sessionID);
       const generationInput = this.consumeGenerationInput(sessionID);
       const span = this.traceState.tracer.startSpan(
         "opencode.generation",
@@ -1275,12 +1592,286 @@ export class LangfuseClient {
         context.active(),
       );
 
-      this.traceState.activeGenerationSteps.set(sessionID, {
+      const step: ActiveGenerationStep = {
         sessionID,
         span,
-      });
+        promptLink,
+        promptVersion,
+      };
+      this.traceState.activeGenerationSteps.set(sessionID, step);
       this.traceState.generationParentSpans.set(sessionID, span);
+      // Judged when a step adopts the span, or when it ends.
+      this.beginPromptVersion(step, undefined);
     });
+  }
+
+  // Keeps the hashes of the system parts that are about to be consumed as the
+  // generation input. Nothing is kept while prompt linking is disabled.
+  private capturePromptLink(sessionID: string): StepPromptLink | undefined {
+    const hashes = this.promptLinking.hashSystem(
+      this.traceState.generationInputSnapshotsBySession.get(sessionID),
+    );
+    return hashes === undefined ? undefined : { hashes, judgedAtEnd: false };
+  }
+
+  // Decides the link without waiting for the prompt API. A result that is not
+  // final yet (no usable snapshot, or no match) is judged once more when the
+  // step ends; a match adds the prompt attributes to the generation span.
+  private judgePromptLink(
+    span: ApiSpan | undefined,
+    link: StepPromptLink | undefined,
+    input: Pick<ActiveGenerationStep, "agent" | "model">,
+    phase: "start" | "end",
+  ) {
+    if (link === undefined) {
+      return {};
+    }
+
+    const status = link.result?.status;
+    const final =
+      status === "matched" ||
+      status === "ambiguous" ||
+      status === "not_registered";
+    if (!final && !(phase === "end" && link.judgedAtEnd)) {
+      link.judgedAtEnd = phase === "end";
+      link.result = this.promptLinking.judge({
+        hashes: link.hashes,
+        agent: input.agent,
+        model: input.model,
+      });
+      span?.setAttributes(promptAttributes(link.result));
+    }
+
+    return link.result === undefined ? {} : { promptLink: link.result };
+  }
+
+  // Keeps only the scan result of the instruction block, never its text.
+  private capturePromptVersion(
+    sessionID: string,
+  ): StepPromptVersion | undefined {
+    const config = this.promptLinking.versionsConfig;
+    if (config === undefined) {
+      return undefined;
+    }
+    try {
+      const snapshot =
+        this.traceState.generationInputSnapshotsBySession.get(sessionID);
+      const field = (key: string): unknown =>
+        typeof snapshot === "object" && snapshot !== null
+          ? Reflect.get(snapshot, key)
+          : undefined;
+      return {
+        scan: scanInstruction(field("system"), config.instructionPath),
+        changed: instructionChanged(field("messages"), config.instructionPath),
+        stamped: false,
+      };
+    } catch (error) {
+      this.promptVersionFault(error);
+      return undefined;
+    }
+  }
+
+  private openTurnVersion(sessionID: string, span: ApiSpan) {
+    if (this.promptLinking.versionsConfig === undefined) {
+      return;
+    }
+    try {
+      this.turnVersionSummaries.set(span.spanContext().spanId, {
+        sessionID,
+        startMs: Date.now(),
+        summary: emptyPromptVersionSummary(),
+      });
+    } catch (error) {
+      this.promptVersionFault(error);
+    }
+  }
+
+  // A generation entry exists from its span's start until its value is final;
+  // until then, windows of its session are undecided.
+  private beginPromptVersion(
+    step: PromptVersionStep,
+    turnMessageID: string | undefined,
+  ) {
+    const version = step.promptVersion;
+    if (version === undefined) {
+      return;
+    }
+    try {
+      version.entryId = step.span.spanContext().spanId;
+      version.turnSpanId = this.getTurnObservation(
+        step.sessionID,
+        turnMessageID,
+      )?.span.spanContext().spanId;
+      this.versionHistory.begin(step.sessionID, version.entryId);
+    } catch (error) {
+      version.stamped = true;
+      this.promptVersionFault(error);
+    }
+  }
+
+  // Determines the generation's value. At start it is used only when nothing
+  // can change it later; at the end it is used whatever it is. The span gets
+  // it exactly once.
+  private judgePromptVersion(
+    step: PromptVersionStep,
+    phase: "start" | "end",
+    agent = step.agent,
+  ) {
+    const version = step.promptVersion;
+    if (
+      version === undefined ||
+      version.stamped ||
+      version.entryId === undefined
+    ) {
+      return;
+    }
+    const entryId = version.entryId;
+
+    try {
+      const config = this.promptLinking.versionsConfig;
+      if (config === undefined) {
+        version.stamped = true;
+        this.versionHistory.abandon(step.sessionID, entryId);
+        return;
+      }
+
+      // Linking can be turned off for the process after the step started; a
+      // link result from before that is not used then (spec D6).
+      const linkingEnabled =
+        step.promptLink !== undefined && this.promptLinking.linkingEnabled;
+      const agentsMd: AgentsMdResult =
+        version.scan.status === "found"
+          ? this.promptLinking.lookupInstruction(
+              config.instructionPrompt,
+              version.scan.hash,
+            )
+          : { status: version.scan.status };
+      const value = buildPromptVersionValue({
+        prompt: config.instructionPrompt,
+        agentsMd,
+        changed: version.changed,
+        otherCount: version.scan.otherCount,
+        agent,
+        link: linkingEnabled
+          ? this.agentPromptLink(step, phase, agent)
+          : undefined,
+        linkingEnabled,
+      });
+      if (
+        phase === "start" &&
+        !(
+          FINAL_AGENTS_MD.has(value.agentsMdStatus) &&
+          (value.agentPromptStatus === undefined ||
+            FINAL_AGENT_PROMPT.has(value.agentPromptStatus))
+        )
+      ) {
+        return;
+      }
+
+      version.stamped = true;
+      promptVersionStamp.write(step.span, promptVersionAttributes(value));
+      this.versionHistory.finish(step.sessionID, entryId, value);
+      const turn =
+        version.turnSpanId === undefined
+          ? undefined
+          : this.turnVersionSummaries.get(version.turnSpanId);
+      if (turn !== undefined) {
+        addToPromptVersionSummary(turn.summary, value);
+      }
+    } catch (error) {
+      version.stamped = true;
+      try {
+        this.versionHistory.abandon(step.sessionID, entryId);
+      } catch {
+        // The fault below is reported once either way.
+      }
+      this.promptVersionFault(error);
+    }
+  }
+
+  // The agent prompt result for a prompt version. At the end, a result that
+  // is not final and was not judged at the end yet (bulk end, turn end,
+  // one-shot) is judged once more, for the prompt version only: the span's
+  // prompt link attributes and metadata stay as they are.
+  private agentPromptLink(
+    step: PromptVersionStep,
+    phase: "start" | "end",
+    agent: string | undefined,
+  ) {
+    const link = step.promptLink;
+    if (
+      link === undefined ||
+      phase === "start" ||
+      link.judgedAtEnd ||
+      (link.result !== undefined && FINAL_LINK.has(link.result.status))
+    ) {
+      return link?.result;
+    }
+    return this.promptLinking.judge({
+      hashes: link.hashes,
+      agent,
+      model: step.model,
+    });
+  }
+
+  private finalizeGeneration(step: ActiveGenerationStep, agent = step.agent) {
+    this.judgePromptVersion(step, "end", agent);
+  }
+
+  // Called right before a turn span ends, on every end path; idempotent.
+  private finalizeTurn(observation: TurnObservation) {
+    if (this.stampedTurnSpans.has(observation.span)) {
+      return;
+    }
+    this.stampedTurnSpans.add(observation.span);
+
+    let turnSpanID: string | undefined;
+    try {
+      turnSpanID = observation.span.spanContext().spanId;
+      const config = this.promptLinking.versionsConfig;
+      if (config === undefined) {
+        return;
+      }
+
+      for (const step of new Set([
+        ...this.traceState.activeGenerationSteps.values(),
+        ...this.traceState.activeGenerationStepsByMessageId.values(),
+      ])) {
+        if (
+          step.sessionID === observation.sessionID &&
+          step.promptVersion?.turnSpanId === turnSpanID
+        ) {
+          this.finalizeGeneration(step);
+        }
+      }
+
+      const state = this.turnVersionSummaries.get(turnSpanID);
+      if (state === undefined) {
+        return;
+      }
+      const value = promptVersionSummaryValue(
+        state.summary,
+        config.instructionPrompt,
+      );
+      const attributes =
+        value === undefined
+          ? historyAttributes(
+              this.versionHistory,
+              config,
+              observation.sessionID,
+              state.startMs,
+            )
+          : promptVersionAttributes(value);
+      if (attributes !== undefined) {
+        promptVersionStamp.write(observation.span, attributes);
+      }
+    } catch (error) {
+      this.promptVersionFault(error);
+    } finally {
+      if (turnSpanID !== undefined) {
+        this.turnVersionSummaries.delete(turnSpanID);
+      }
+    }
   }
 
   private withTurnParent<T>(
@@ -1973,7 +2564,112 @@ export type ActiveGenerationStep = {
   };
   span: ApiSpan;
   snapshot?: string;
+  promptLink?: StepPromptLink;
+  promptVersion?: StepPromptVersion;
 };
+
+// What the prompt version of one generation is determined from, held only by
+// its step. Only the scan result is kept, never the instruction text.
+type StepPromptVersion = {
+  entryId?: string;
+  turnSpanId?: string;
+  readonly scan: InstructionScan;
+  readonly changed: boolean;
+  stamped: boolean;
+};
+
+type PromptVersionStep = Pick<
+  ActiveGenerationStep,
+  "sessionID" | "span" | "agent" | "model" | "promptLink" | "promptVersion"
+>;
+
+type SessionKeys = {
+  readonly messages: Set<string>;
+  readonly calls: Set<string>;
+  readonly events: Set<string>;
+  readonly reasoning: Set<string>;
+};
+
+type TurnVersionState = {
+  readonly sessionID: string;
+  readonly startMs: number;
+  readonly summary: TurnPromptVersionSummary;
+};
+
+// Start determinations that nothing later can change (spec D5).
+const FINAL_AGENTS_MD: ReadonlySet<string> = new Set([
+  "matched",
+  "absent",
+  "ambiguous",
+  "boundary_unknown",
+]);
+const FINAL_LINK: ReadonlySet<string> = new Set([
+  "matched",
+  "ambiguous",
+  "not_registered",
+]);
+const FINAL_AGENT_PROMPT: ReadonlySet<string> = new Set([
+  "matched",
+  "ambiguous",
+  "not_registered",
+  "disabled",
+]);
+
+// The attributes a span covering [fromMs, now] gets from the session history.
+const historyAttributes = (
+  history: SessionVersionHistory,
+  config: PromptVersionsConfig,
+  sessionID: string,
+  fromMs: number,
+) => {
+  const summary = history.summarize(sessionID, fromMs, Date.now());
+  switch (summary.kind) {
+    case "window": {
+      const value = combinePromptVersionValues(
+        summary.values,
+        config.instructionPrompt,
+      );
+      return value === undefined ? undefined : promptVersionAttributes(value);
+    }
+    case "latest":
+      return promptVersionAttributes(summary.value);
+    case "unavailable":
+      return unavailablePromptVersionAttributes;
+  }
+};
+
+// One process-wide warning for internal errors of prompt versions. It names
+// the error type only: a message could quote instruction text.
+const createPromptVersionFault = () => {
+  let warned = false;
+  return (error: unknown) => {
+    if (warned) {
+      return;
+    }
+    warned = true;
+    console.warn(
+      `[Langfuse prompt versions] internal error (${
+        error instanceof Error ? error.name : typeof error
+      }); prompt version attributes skipped`,
+    );
+  };
+};
+
+// What the prompt link of one generation is judged from. The prompt text
+// itself is not kept, only the hashes of the system parts.
+type StepPromptLink = {
+  readonly hashes: readonly string[];
+  result?: PromptLinkResult;
+  judgedAtEnd: boolean;
+};
+
+const promptAttributes = (result: PromptLinkResult | undefined) =>
+  result?.status === "matched" && result.version !== undefined
+    ? {
+        "langfuse.observation.prompt.name": result.name,
+        "langfuse.observation.prompt.version": result.version,
+      }
+    : {};
 
 export class LangfuseClientService extends EffectContext.Service<
   LangfuseClientService,
@@ -2024,7 +2720,12 @@ const makeOpencodeVersionSpanProcessor = (version: string) =>
   }) satisfies SpanProcessor;
 
 // Langfuse's OTEL processor may auto-mark exported spans as app roots, this overrides that.
-const makeAppRootSpanProcessor = (tracerName: string) =>
+// It runs after LangfuseSpanProcessor, so the prompt versions it stamps on the
+// other spans of a session are not overridden by LANGFUSE_RELEASE.
+const makeAppRootSpanProcessor = (
+  tracerName: string,
+  stamp: (span: Span) => void,
+) =>
   ({
     onStart: (span: Span) => {
       if (span.instrumentationScope.name !== tracerName) {
@@ -2035,6 +2736,7 @@ const makeAppRootSpanProcessor = (tracerName: string) =>
         "langfuse.internal.is_app_root",
         span.name === "opencode.turn",
       );
+      stamp(span);
     },
     onEnd: () => undefined,
     shutdown: () => Promise.resolve(),
@@ -2053,6 +2755,47 @@ export const createLangfuseClient = (input: {
 }) =>
   Effect.sync(() => {
     const tracerName = "opencode-langfuse-plugin";
+    const promptLinking = new PromptLinking({
+      baseUrl: input.baseUrl,
+      publicKey: input.publicKey,
+      secretKey: input.secretKey,
+    });
+    const versionHistory = new SessionVersionHistory({
+      startedAtMs: Date.now(),
+      now: Date.now,
+    });
+    const promptVersionFault = createPromptVersionFault();
+    // Generations and turns are stamped by the client when their value is
+    // final; every other span of a session gets the value of its window.
+    const stampSessionSpan = (span: Span) => {
+      try {
+        const config = promptLinking.versionsConfig;
+        if (
+          config === undefined ||
+          span.name.startsWith("opencode.generation") ||
+          span.name.startsWith("opencode.turn")
+        ) {
+          return;
+        }
+        const sessionID = span.attributes["session.id"];
+        if (typeof sessionID !== "string") {
+          return;
+        }
+        const [seconds, nanoseconds] = span.startTime;
+        const attributes = historyAttributes(
+          versionHistory,
+          config,
+          sessionID,
+          seconds * 1000 + nanoseconds / 1e6,
+        );
+        if (attributes !== undefined) {
+          promptVersionStamp.write(span, attributes);
+        }
+      } catch (error) {
+        promptVersionFault(error);
+      }
+    };
+
     const processor = new LangfuseSpanProcessor({
       publicKey: input.publicKey,
       secretKey: input.secretKey,
@@ -2082,7 +2825,7 @@ export const createLangfuseClient = (input: {
           ? [makeTagsSpanProcessor(input.tags)]
           : []),
         processor,
-        makeAppRootSpanProcessor(tracerName),
+        makeAppRootSpanProcessor(tracerName, stampSessionSpan),
       ],
     });
     const traceState: LangfuseTraceState = {
@@ -2114,5 +2857,8 @@ export const createLangfuseClient = (input: {
       baseUrl: input.baseUrl,
       traceState,
       forceFlush: Effect.tryPromise(() => processor.forceFlush()),
+      promptLinking,
+      versionHistory,
+      promptVersionFault,
     });
   });
