@@ -8,7 +8,8 @@ import { Agent, Model, Provider } from "@opencode/plugin";
 import type { Hooks } from "@opencode/plugin/promise/registration";
 import type { SessionHooks as SessionHookInputs } from "@opencode/plugin/promise/session";
 import { CallID, Error as ToolError } from "@opencode/plugin/promise/tool";
-import { trace } from "@opentelemetry/api";
+import { DiagLogLevel, diag, trace } from "@opentelemetry/api";
+import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import { Schema } from "effect";
 import { beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
@@ -1269,6 +1270,165 @@ test("links V2 child sessions prompted before their creation event to the parent
   ).toMatchObject({ parentSessionID });
   expect(childGeneration.traceId).toBe(parentGeneration.traceId);
   expect(childGeneration.parentSpanId).toBe(childTurn.spanId);
+});
+
+// A consumer outside the package (such as evaluation-grains) reaches the
+// plugin's bundled OpenTelemetry objects structurally, without their types.
+const readProperty = (value: unknown, key: string | symbol): unknown =>
+  (typeof value === "object" && value !== null) || typeof value === "function"
+    ? Reflect.get(value, key)
+    : undefined;
+const callMethod = (
+  target: unknown,
+  key: string,
+  ...args: unknown[]
+): unknown => {
+  const method = readProperty(target, key);
+  if (typeof method !== "function") {
+    throw new Error(`Expected method ${key}`);
+  }
+  return Reflect.apply(method, target, args);
+};
+const classNameOf = (value: unknown) =>
+  readProperty(readProperty(value, "constructor"), "name");
+const globalTraceRegistration = () =>
+  readProperty(
+    readProperty(globalThis, Symbol.for("opentelemetry.js.api.1")),
+    "trace",
+  );
+const createIdlePluginContext = () =>
+  createPluginContext({
+    sessionHook: createHookRegistry<SessionHookInputs>().register,
+    toolHook: createHookRegistry<ToolHookInputs>().register,
+    subscribe: () => ({
+      async *[Symbol.asyncIterator]() {
+        await Promise.resolve();
+        yield* [];
+      },
+    }),
+  });
+
+test("registers its tracer provider globally with the route evaluation-grains verifies when no global provider exists", async () => {
+  const { spans, collectorErrors } = await createCollector();
+  expect(globalTraceRegistration()).toBeUndefined();
+  const registryKey = Symbol.for("opentelemetry.js.api.1");
+  const registryBefore = readProperty(globalThis, registryKey);
+  const contextBefore = readProperty(registryBefore, "context");
+  const propagationBefore = readProperty(registryBefore, "propagation");
+
+  const cleanup = await LangfusePlugin.setup(createIdlePluginContext());
+
+  const registryAfter = readProperty(globalThis, registryKey);
+  expect(readProperty(registryAfter, "context")).toBe(contextBefore);
+  expect(readProperty(registryAfter, "propagation")).toBe(propagationBefore);
+
+  // The checks of evaluation-grains' verifyRoute, which reads the global
+  // OpenTelemetry registry instead of importing the plugin.
+  expect(readProperty(registryAfter, "version")).toMatch(/^1\./);
+  const provider = callMethod(globalTraceRegistration(), "getDelegate");
+  expect(classNameOf(provider)).toBe("NodeTracerProvider");
+  const processors: unknown = readProperty(
+    readProperty(provider, "_activeSpanProcessor"),
+    "_spanProcessors",
+  );
+  if (!Array.isArray(processors)) {
+    throw new Error("Expected the provider's span processor list");
+  }
+  const processorList: unknown[] = processors;
+  expect(processorList.length).toBeGreaterThanOrEqual(3);
+  expect(processorList.length).toBeLessThanOrEqual(5);
+  const langfuseProcessors = processorList.filter(
+    (processor) => classNameOf(processor) === "LangfuseSpanProcessor",
+  );
+  expect(langfuseProcessors).toHaveLength(1);
+  const [langfuseProcessor] = langfuseProcessors;
+  const batchProcessor = readProperty(langfuseProcessor, "processor");
+  const exporter = readProperty(batchProcessor, "_exporter");
+  expect(classNameOf(batchProcessor)).toBe("BatchSpanProcessor");
+  expect(classNameOf(exporter)).toBe("SizeLimitedSpanExporter");
+  expect(classNameOf(readProperty(exporter, "delegate"))).toBe(
+    "OTLPTraceExporter",
+  );
+  expect(readProperty(langfuseProcessor, "baseUrl")).toBe(
+    process.env.LANGFUSE_BASE_URL,
+  );
+  expect(readProperty(langfuseProcessor, "environment")).toBe(
+    "integration-test",
+  );
+  expect(
+    callMethod(langfuseProcessor, "shouldExportSpan", {
+      otelSpan: { instrumentationScope: { name: "opencode-langfuse-plugin" } },
+    }),
+  ).toBe(true);
+  for (const processor of processorList) {
+    if (processor === langfuseProcessor) {
+      continue;
+    }
+    expect(classNameOf(processor)).toBe("Object");
+    expect(
+      typeof processor === "object" && processor !== null
+        ? Object.keys(processor).sort()
+        : undefined,
+    ).toEqual(["forceFlush", "onEnd", "onStart", "shutdown"]);
+  }
+
+  // The emission itself: a root span started on the verified provider under
+  // the plugin's scope reaches Langfuse.
+  const tracer = callMethod(
+    provider,
+    "getTracer",
+    "opencode-langfuse-plugin",
+    "evaluation-grains/2",
+  );
+  const span = callMethod(tracer, "startSpan", "opencode.task", {
+    root: true,
+    attributes: { "session.id": "global-route-session" },
+  });
+  expect(callMethod(span, "isRecording")).toBe(true);
+  callMethod(span, "end");
+  const otherTracer = callMethod(provider, "getTracer", "other-scope");
+  const otherSpan = callMethod(otherTracer, "startSpan", "other", {
+    root: true,
+  });
+  expect(callMethod(otherSpan, "isRecording")).toBe(true);
+  callMethod(otherSpan, "end");
+  await cleanup?.();
+
+  expect(collectorErrors).toEqual([]);
+  expect(spans.map((exported) => exported.name)).toEqual(["opencode.task"]);
+});
+
+test("leaves an existing global tracer provider in place without trying to register", async () => {
+  await createCollector();
+  const hostProvider = new NodeTracerProvider();
+  const reportedErrors: string[] = [];
+  // Only the tracer provider: createCollector's trace.disable() restores it.
+  trace.setGlobalTracerProvider(hostProvider);
+  // OpenTelemetry reports a rejected registration through the host's logger.
+  diag.setLogger(
+    {
+      error: (message) => {
+        reportedErrors.push(message);
+      },
+      warn: () => undefined,
+      info: () => undefined,
+      debug: () => undefined,
+      verbose: () => undefined,
+    },
+    { logLevel: DiagLogLevel.ERROR, suppressOverrideMessage: true },
+  );
+  onTestFinished(async () => {
+    diag.disable();
+    await hostProvider.shutdown();
+  });
+
+  const cleanup = await LangfusePlugin.setup(createIdlePluginContext());
+  await cleanup?.();
+
+  expect(callMethod(globalTraceRegistration(), "getDelegate")).toBe(
+    hostProvider,
+  );
+  expect(reportedErrors).toEqual([]);
 });
 
 const runtime = vi.hoisted(() => ({

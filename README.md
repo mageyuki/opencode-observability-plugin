@@ -5,7 +5,7 @@
 > [`@langfuse/opencode-observability-plugin`](https://github.com/langfuse/opencode-observability-plugin)
 > that adds [prompt linking](#prompt-linking) and [prompt versions](#prompt-versions).
 > It is not maintained or supported by Langfuse. Use
-> `@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.1` in place of
+> `@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.2` in place of
 > `@langfuse/opencode-observability-plugin` in the examples below. See
 > [FORK.md](./FORK.md) for the upstream base, the version scheme and the
 > upstream status.
@@ -145,7 +145,7 @@ The plugin can record which version of a global instruction file (`AGENTS.md`) a
 {
   "plugins": [
     {
-      "package": "@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.1",
+      "package": "@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.2",
       "options": {
         "promptLinking": { "agentPrompt": "agents/{agent}" },
         "promptVersions": {
@@ -189,7 +189,7 @@ How it works and its limits:
 
 - The block of the configured path is found in the system prompt by its `Instructions from: <path>` header and ends at the first blank line followed by another header or the `Today's date:` line (the OpenCode v2.1.1 format). Without that terminator the status is `boundary_unknown` and no release is written. Its text, with CRLF converted to LF and trailing whitespace trimmed, is hashed and compared with the newest 50 versions of the prompt; the newest version with exactly that text wins. Versions whose text contains a blank line followed by `Instructions from: ` or `Today's date: ` are not indexed.
 - A change notice of OpenCode v2.1.1 for the configured path in the messages (`The instructions from <path> changed. Here's the diff:`, `… no longer apply.`, or `New instructions apply from:` followed by the path's block) marks the value `+changed`. If OpenCode changes these texts, changes are no longer detected and the session's starting version is recorded.
-- A generation is stamped once, when its value is final (at step start, or at step end at the latest). A turn is stamped right before it ends from its generations. Every other span with a `session.id` (tools, events and other spans started through the plugin's tracer) is stamped when it starts from the values determined inside its window `[start, now]`, or, if there are none, the last value before it. Window stamping skips names starting with `opencode.generation`, so `opencode.generation.failed` and `opencode.generation.retry` get neither `langfuse.release` nor `langfuse.version` from this path; generation spans are stamped on their own path. A window that starts before the OpenCode process started, before history that had to be dropped, or while a generation of the session is still undetermined gets only `agentsMdStatus=unavailable`. So does a window with no value determined inside it or before it (for example a session first seen after OpenCode restarted, or after a reset of the plugin's whole state). Since upstream `v0.7.0`, spans that other plugins start through the global OpenTelemetry API (for example evaluation tasks) do not pass through this plugin and are not stamped.
+- A generation is stamped once, when its value is final (at step start, or at step end at the latest). A turn is stamped right before it ends from its generations. Every other span with a `session.id` (tools, events and other spans started through the plugin's tracer) is stamped when it starts from the values determined inside its window `[start, now]`, or, if there are none, the last value before it. Window stamping skips names starting with `opencode.generation`, so `opencode.generation.failed` and `opencode.generation.retry` get neither `langfuse.release` nor `langfuse.version` from this path; generation spans are stamped on their own path. A window that starts before the OpenCode process started, before history that had to be dropped, or while a generation of the session is still undetermined gets only `agentsMdStatus=unavailable`. So does a window with no value determined inside it or before it (for example a session first seen after OpenCode restarted, or after a reset of the plugin's whole state). Spans that other plugins start through the global OpenTelemetry API under the plugin's tracer scope (for example evaluation tasks) are stamped the same way when the plugin's tracer provider is the global one. It is the global one when no other global tracer provider was registered before the plugin started (see [FORK.md](./FORK.md#global-tracer-provider)); otherwise such spans do not pass through this plugin and are not stamped. `0.7.0-mageyuki.1` never stamped them.
 - The history is kept per session, so a subagent's generations do not count for its parent's spans. In the Metrics API a subagent turn's score is grouped by the trace root's (the parent's) values.
 - These attributes are written after the Langfuse span processor, so a `LANGFUSE_RELEASE` environment variable does not override them; spans that get no release keep the environment value.
 - The span processors are the same as without the feature. OpenCode 1 is not supported.

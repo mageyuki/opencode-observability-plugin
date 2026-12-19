@@ -2743,6 +2743,23 @@ const makeAppRootSpanProcessor = (
     forceFlush: () => Promise.resolve(),
   }) satisfies SpanProcessor;
 
+// Where every copy of @opentelemetry/api 1.x keeps its global registrations.
+const OTEL_API_REGISTRY = Symbol.for("opentelemetry.js.api.1");
+
+// The registry is read directly because the API cannot answer this:
+// trace.getTracerProvider() returns a proxy whether or not one is registered,
+// and its delegate goes stale when another copy of the API (the plugin bundles
+// its own) removes the registration.
+const hasGlobalTracerProvider = () => {
+  const registry: unknown = Reflect.get(globalThis, OTEL_API_REGISTRY);
+  return (
+    typeof registry === "object" &&
+    registry !== null &&
+    "trace" in registry &&
+    registry.trace != null
+  );
+};
+
 export const createLangfuseClient = (input: {
   publicKey: string;
   secretKey: string;
@@ -2805,7 +2822,7 @@ export const createLangfuseClient = (input: {
         otelSpan.instrumentationScope.name === tracerName,
     });
     const provider = new NodeTracerProvider({
-      // Honor OTEL resource configuration without registering a global provider.
+      // Honor OTEL resource configuration.
       resource: defaultResource()
         .merge(detectResources({ detectors: [envDetector] }))
         .merge(
@@ -2828,6 +2845,15 @@ export const createLangfuseClient = (input: {
         makeAppRootSpanProcessor(tracerName, stampSessionSpan),
       ],
     });
+    // Consumers that find the plugin through the global OpenTelemetry API
+    // (evaluation-grains verifies this provider there and emits through it)
+    // need it registered. A provider that is already registered stays: the
+    // plugin then traces on its own provider only, as upstream does. Only the
+    // tracer provider is registered; the context manager and the propagator
+    // stay private, so NodeTracerProvider.register() is not used.
+    if (!hasGlobalTracerProvider()) {
+      trace.setGlobalTracerProvider(provider);
+    }
     const traceState: LangfuseTraceState = {
       tracerName,
       tracer: provider.getTracer(tracerName, PLUGIN_VERSION),
