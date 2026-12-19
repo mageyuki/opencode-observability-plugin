@@ -36,6 +36,12 @@ import {
   type TurnPromptVersionSummary,
 } from "./prompt-versions.js";
 import { SESSION_HOLDS, SessionHoldTable } from "./session-holds.js";
+import {
+  SKILL_TRACING,
+  SkillTracing,
+  type buildSkillsAvailable,
+  type SkillLink,
+} from "./skill-tracing.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 // Parent spans stay local to the plugin, even when the host has its own provider.
@@ -66,6 +72,9 @@ export class LangfuseClient {
   // Which plugin instance holds a session; a client of another build has
   // none (spec D3, D7).
   readonly [SESSION_HOLDS]: SessionHoldTable;
+  // Plugin instances open their skill tracing through this marker; only the
+  // Langfuse skill versions are shared between them.
+  readonly [SKILL_TRACING]: SkillTracing;
   private readonly traceState: LangfuseTraceState;
   private readonly assistantParents = new Map<
     string,
@@ -87,6 +96,7 @@ export class LangfuseClient {
     traceState: LangfuseTraceState;
     forceFlush: Effect.Effect<void, unknown>;
     promptLinking: PromptLinking;
+    skillTracing: SkillTracing;
     versionHistory: SessionVersionHistory;
     promptVersionFault: (error: unknown) => void;
   }) {
@@ -97,6 +107,7 @@ export class LangfuseClient {
     this.versionHistory = input.versionHistory;
     this.promptVersionFault = input.promptVersionFault;
     this[PROMPT_LINKING] = input.promptLinking;
+    this[SKILL_TRACING] = input.skillTracing;
     this[SESSION_HOLDS] = new SessionHoldTable({
       end: (sessionID) => {
         this.endActiveToolObservations(sessionID);
@@ -134,6 +145,7 @@ export class LangfuseClient {
       state.generationParentSpans,
       state.generationInputsBySession,
       state.generationInputSnapshotsBySession,
+      state.generationSkillsBySession,
       state.latestTurnObservationsBySession,
       state.sessionHistories,
       state.pendingUserMessageIdsBySession,
@@ -194,6 +206,7 @@ export class LangfuseClient {
     this.traceState.generationParentSpans.clear();
     this.traceState.generationInputsBySession.clear();
     this.traceState.generationInputSnapshotsBySession.clear();
+    this.traceState.generationSkillsBySession.clear();
     this.traceState.turnObservationsByMessageId.clear();
     this.traceState.latestTurnObservationsBySession.clear();
     this.traceState.finalizedToolCallIds.clear();
@@ -388,6 +401,7 @@ export class LangfuseClient {
     this.traceState.generationParentSpans.delete(sessionID);
     this.traceState.generationInputsBySession.delete(sessionID);
     this.traceState.generationInputSnapshotsBySession.delete(sessionID);
+    this.traceState.generationSkillsBySession.delete(sessionID);
     this.traceState.latestTurnObservationsBySession.delete(sessionID);
     this.traceState.sessionHistories.delete(sessionID);
     this.traceState.pendingUserMessageIdsBySession.delete(sessionID);
@@ -439,6 +453,8 @@ export class LangfuseClient {
         step.span.recordException({ message, name: error.name });
       }
 
+      // A placeholder that no step adopted ends as its creator left it.
+      this.settlePlaceholderSkills(step, step.placeholderSkills?.creator);
       this.finalizeGeneration(step);
       step.span.end();
     }
@@ -633,6 +649,8 @@ export class LangfuseClient {
     model: NonNullable<ActiveGenerationStep["model"]>;
     started: number;
     snapshot?: string;
+    // The OpenCode 2 instance with skill tracing that starts the step.
+    skillsOwner?: symbol;
   }) {
     const messageID = input.assistantMessageID;
     if (messageID != null) {
@@ -646,12 +664,22 @@ export class LangfuseClient {
       input.sessionID,
     );
 
-    if (
-      messageID != null &&
-      !existingMessageStep &&
-      this.traceState.generationSpansByMessageId.has(messageID)
-    ) {
-      return;
+    if (messageID != null && !existingMessageStep) {
+      const restored =
+        this.traceState.generationSpansByMessageId.get(messageID);
+      if (restored !== undefined) {
+        // A tool call's hooks may have restored the placeholder as this
+        // message's generation: this step adopts it all the same.
+        if (
+          existingStep?.placeholderSkills !== undefined &&
+          (existingStep.messageID === messageID ||
+            existingStep.span.spanContext().spanId ===
+              restored.spanContext().spanId)
+        ) {
+          this.settlePlaceholderSkills(existingStep, input.skillsOwner);
+        }
+        return;
+      }
     }
 
     if (existingMessageStep && messageID != null) {
@@ -684,6 +712,7 @@ export class LangfuseClient {
           variant: updatedStep.model.variant,
           snapshot: updatedStep.snapshot,
           ...promptLink,
+          ...skillsMetadata(updatedStep.skills),
         }),
       );
       this.traceState.activeGenerationStepsByMessageId.set(
@@ -699,6 +728,8 @@ export class LangfuseClient {
     }
 
     if (existingStep && existingStep.messageID == null && messageID != null) {
+      // The instance that starts the step adopts the placeholder.
+      this.settlePlaceholderSkills(existingStep, input.skillsOwner);
       const updatedStep = {
         ...existingStep,
         sessionID: input.sessionID,
@@ -730,6 +761,7 @@ export class LangfuseClient {
           variant: input.model.variant,
           snapshot: input.snapshot,
           ...promptLink,
+          ...skillsMetadata(existingStep.skills),
         }),
       );
       this.traceState.activeGenerationSteps.set(input.sessionID, updatedStep);
@@ -759,6 +791,10 @@ export class LangfuseClient {
       input.sessionID,
       input.assistantMessageID,
     );
+    const skills = this.consumeGenerationSkills(
+      input.sessionID,
+      input.skillsOwner,
+    );
     const promptLink = this.judgePromptLink(
       undefined,
       stepPromptLink,
@@ -785,8 +821,10 @@ export class LangfuseClient {
               variant: input.model.variant,
               snapshot: input.snapshot,
               ...promptLink,
+              ...skillsMetadata(skills),
             }),
             ...promptAttributes(stepPromptLink?.result),
+            ...skillsAttributes(skills),
           },
           startTime: new Date(input.started),
         },
@@ -802,6 +840,7 @@ export class LangfuseClient {
         snapshot: input.snapshot,
         promptLink: stepPromptLink,
         promptVersion: stepPromptVersion,
+        skills,
       };
       this.traceState.activeGenerationSteps.set(input.sessionID, newStep);
       if (messageID != null) {
@@ -852,8 +891,20 @@ export class LangfuseClient {
     );
   }
 
-  setGenerationInputSnapshot(sessionID: string, input: unknown) {
+  // `pending` is the generation's skills_available, computed by an OpenCode 2
+  // instance with skill tracing enabled; it is consumed with the snapshot,
+  // and written only by a generation that the same instance starts.
+  setGenerationInputSnapshot(
+    sessionID: string,
+    input: unknown,
+    pending?: PendingSkills,
+  ) {
     this.traceState.generationInputSnapshotsBySession.set(sessionID, input);
+    if (pending === undefined) {
+      this.traceState.generationSkillsBySession.delete(sessionID);
+    } else {
+      this.traceState.generationSkillsBySession.set(sessionID, pending);
+    }
   }
 
   private traceFormattedUserMessage(input: {
@@ -1051,6 +1102,8 @@ export class LangfuseClient {
       reasoning: number;
       cache: { read: number; write: number };
     };
+    // The OpenCode 2 instance with skill tracing that traces the step.
+    skillsOwner?: symbol;
   }) {
     if (this.traceState.abortedSessions.has(input.sessionID)) {
       return;
@@ -1087,6 +1140,8 @@ export class LangfuseClient {
         : undefined);
 
     if (step) {
+      // A placeholder no step adopted yet is adopted by this one.
+      this.settlePlaceholderSkills(step, input.skillsOwner);
       const promptLink = this.judgePromptLink(
         step.span,
         step.promptLink,
@@ -1131,6 +1186,7 @@ export class LangfuseClient {
           variant: step.model?.variant,
           snapshot: step.snapshot,
           ...promptLink,
+          ...skillsMetadata(step.skills),
         }),
       );
 
@@ -1158,6 +1214,10 @@ export class LangfuseClient {
     const generationInput = this.consumeGenerationInput(
       input.sessionID,
       input.messageID,
+    );
+    const skills = this.consumeGenerationSkills(
+      input.sessionID,
+      input.skillsOwner,
     );
     const promptLink = this.judgePromptLink(
       undefined,
@@ -1204,8 +1264,10 @@ export class LangfuseClient {
               mode: input.mode,
               finish: input.finish,
               ...promptLink,
+              ...skillsMetadata(skills),
             }),
             ...promptAttributes(stepPromptLink?.result),
+            ...skillsAttributes(skills),
           },
           startTime: new Date(input.created),
         },
@@ -1260,6 +1322,8 @@ export class LangfuseClient {
         : activeStep;
 
     if (step) {
+      // A failure adopts nothing: a placeholder ends as its creator left it.
+      this.settlePlaceholderSkills(step, step.placeholderSkills?.creator);
       const promptLink = this.judgePromptLink(
         step.span,
         step.promptLink,
@@ -1278,6 +1342,7 @@ export class LangfuseClient {
           variant: step.model?.variant,
           snapshot: step.snapshot,
           ...promptLink,
+          ...skillsMetadata(step.skills),
         }),
       );
       step.span.setStatus({
@@ -1380,6 +1445,8 @@ export class LangfuseClient {
     args: unknown;
     messageID?: string;
     started?: number;
+    // The OpenCode 2 instance with skill tracing that traces the call.
+    skillsOwner?: symbol;
   }) {
     if (
       this.traceState.finalizedToolCallIds.has(input.callID) ||
@@ -1395,7 +1462,7 @@ export class LangfuseClient {
       messageID == null ||
       !this.traceState.generationSpansByMessageId.has(messageID)
     ) {
-      this.ensureGenerationParent(input.sessionID);
+      this.ensureGenerationParent(input.sessionID, input.skillsOwner);
     }
 
     this.withObservationParent(
@@ -1441,6 +1508,12 @@ export class LangfuseClient {
     messageID?: string;
     started?: number;
     completed?: number;
+    // A successful `skill` call's link and, when Langfuse can accept one, its
+    // skills_available (OpenCode 2 with skill tracing enabled). The call's
+    // input is recorded unchanged.
+    skills?: Partial<GenerationSkills> & { link: SkillLink };
+    // The OpenCode 2 instance with skill tracing that traces the call.
+    skillsOwner?: symbol;
   }) {
     if (this.traceState.finalizedToolCallIds.has(input.callID)) {
       return;
@@ -1454,6 +1527,7 @@ export class LangfuseClient {
         args: input.args,
         messageID: input.messageID,
         started: input.started,
+        skillsOwner: input.skillsOwner,
       });
     }
 
@@ -1477,8 +1551,12 @@ export class LangfuseClient {
       JSON.stringify({
         callID: input.callID,
         tool: input.tool,
+        ...(input.skills === undefined
+          ? {}
+          : { skillLink: input.skills.link, ...skillsMetadata(input.skills) }),
       }),
     );
+    span.setAttributes(skillsAttributes(input.skills));
 
     span.end(
       input.completed === undefined ? undefined : new Date(input.completed),
@@ -1504,6 +1582,8 @@ export class LangfuseClient {
     args?: unknown;
     messageID?: string;
     started?: number;
+    // The OpenCode 2 instance with skill tracing that traces the call.
+    skillsOwner?: symbol;
   }) {
     if (this.traceState.finalizedToolCallIds.has(input.callID)) {
       return;
@@ -1521,6 +1601,7 @@ export class LangfuseClient {
         args: input.args,
         messageID: input.messageID,
         started: input.started,
+        skillsOwner: input.skillsOwner,
       });
     }
 
@@ -1560,7 +1641,7 @@ export class LangfuseClient {
     this.indexKey(observation.sessionID, "calls", input.callID);
   }
 
-  private ensureGenerationParent(sessionID: string) {
+  private ensureGenerationParent(sessionID: string, skillsOwner?: symbol) {
     if (
       this.traceState.activeGenerationSteps.has(sessionID) ||
       this.traceState.generationParentSpans.has(sessionID)
@@ -1576,6 +1657,8 @@ export class LangfuseClient {
       const promptLink = this.capturePromptLink(sessionID);
       const promptVersion = this.capturePromptVersion(sessionID);
       const generationInput = this.consumeGenerationInput(sessionID);
+      // Written when a step adopts the placeholder, or when it ends.
+      const pending = this.takeGenerationSkills(sessionID);
       const span = this.traceState.tracer.startSpan(
         "opencode.generation",
         {
@@ -1597,6 +1680,9 @@ export class LangfuseClient {
         span,
         promptLink,
         promptVersion,
+        ...(pending === undefined
+          ? {}
+          : { placeholderSkills: { pending, creator: skillsOwner } }),
       };
       this.traceState.activeGenerationSteps.set(sessionID, step);
       this.traceState.generationParentSpans.set(sessionID, span);
@@ -1974,6 +2060,54 @@ export class LangfuseClient {
     );
   }
 
+  // Taken where the generation input snapshot is consumed.
+  private takeGenerationSkills(sessionID: string) {
+    const pending = this.traceState.generationSkillsBySession.get(sessionID);
+    this.traceState.generationSkillsBySession.delete(sessionID);
+    return pending;
+  }
+
+  // The skills a generation that `owner` starts may write. Another instance
+  // (disabled, or at another location with its own skills) takes them away
+  // without writing them.
+  private consumeGenerationSkills(sessionID: string, owner?: symbol) {
+    const pending = this.takeGenerationSkills(sessionID);
+    return owner !== undefined && pending?.owner === owner
+      ? pending.skills
+      : undefined;
+  }
+
+  // Decides a placeholder's skills once: written if `owner` (the adopting
+  // instance, or the creating one when nothing adopts it) computed them,
+  // dropped otherwise. Nothing was written to the span before, so another
+  // instance's skills never reach it.
+  private settlePlaceholderSkills(
+    step: ActiveGenerationStep,
+    owner: symbol | undefined,
+  ) {
+    const placeholder = step.placeholderSkills;
+    if (placeholder === undefined) {
+      return;
+    }
+    step.placeholderSkills = undefined;
+    if (owner === undefined || placeholder.pending.owner !== owner) {
+      return;
+    }
+    step.skills = placeholder.pending.skills;
+    step.span.setAttributes({
+      ...skillsAttributes(step.skills),
+      // A placeholder has no other metadata; an adopting or failing step
+      // writes its whole metadata again afterwards.
+      ...(step.skills.truncated
+        ? {
+            "langfuse.observation.metadata": JSON.stringify(
+              skillsMetadata(step.skills),
+            ),
+          }
+        : {}),
+    });
+  }
+
   private consumeGenerationInput(
     sessionID: string,
     assistantMessageID?: string,
@@ -2281,6 +2415,7 @@ export type LangfuseTraceState = {
   generationParentSpans: Map<string, ApiSpan>;
   generationInputsBySession: Map<string, ChatMlMessage[]>;
   generationInputSnapshotsBySession: Map<string, unknown>;
+  generationSkillsBySession: Map<string, PendingSkills>;
   sessionParentIds: Map<string, string>;
   sessionHistories: Map<string, SessionHistory>;
   pendingUserMessageIdsBySession: Map<string, string>;
@@ -2566,7 +2701,28 @@ export type ActiveGenerationStep = {
   snapshot?: string;
   promptLink?: StepPromptLink;
   promptVersion?: StepPromptVersion;
+  skills?: GenerationSkills;
+  // The skills of a placeholder generation (ensureGenerationParent), not
+  // written yet: the instance that adopts the placeholder writes them if it
+  // computed them, or, when nothing adopts it, the instance that created it.
+  placeholderSkills?: { pending: PendingSkills; creator?: symbol };
 };
+
+// The skills_available of a generation, as the OpenCode 2 entry computed it.
+type GenerationSkills = NonNullable<ReturnType<typeof buildSkillsAvailable>>;
+
+// A generation's skills until its step starts, with the plugin instance that
+// computed them.
+type PendingSkills = { owner: symbol; skills: GenerationSkills };
+
+const skillsAttributes = (skills: Partial<GenerationSkills> | undefined) =>
+  skills?.available === undefined
+    ? {}
+    : { "langfuse.observation.skills_available": skills.available };
+
+// Kept in every metadata write of the span: they replace the whole value.
+const skillsMetadata = (skills: Partial<GenerationSkills> | undefined) =>
+  skills?.truncated === true ? { skillsAvailableTruncated: true } : {};
 
 // What the prompt version of one generation is determined from, held only by
 // its step. Only the scan result is kept, never the instruction text.
@@ -2777,6 +2933,11 @@ export const createLangfuseClient = (input: {
       publicKey: input.publicKey,
       secretKey: input.secretKey,
     });
+    const skillTracing = new SkillTracing({
+      baseUrl: input.baseUrl,
+      publicKey: input.publicKey,
+      secretKey: input.secretKey,
+    });
     const versionHistory = new SessionVersionHistory({
       startedAtMs: Date.now(),
       now: Date.now,
@@ -2874,6 +3035,7 @@ export const createLangfuseClient = (input: {
       generationParentSpans: new Map<string, ApiSpan>(),
       generationInputsBySession: new Map<string, ChatMlMessage[]>(),
       generationInputSnapshotsBySession: new Map<string, unknown>(),
+      generationSkillsBySession: new Map<string, PendingSkills>(),
       sessionParentIds: new Map<string, string>(),
       sessionHistories: new Map<string, SessionHistory>(),
       pendingUserMessageIdsBySession: new Map<string, string>(),
@@ -2884,6 +3046,7 @@ export const createLangfuseClient = (input: {
       traceState,
       forceFlush: Effect.tryPromise(() => processor.forceFlush()),
       promptLinking,
+      skillTracing,
       versionHistory,
       promptVersionFault,
     });

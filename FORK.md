@@ -110,8 +110,32 @@ The fork keeps separate change sets on top of the upstream base:
    `src/langfuse.ts` and `test/integration/v2.test.ts` and is not proposed
    upstream.
 
-Without `promptLinking` and `promptVersions` options the plugin sends the same
-spans as upstream `v0.7.0` in a process with one location; only the
+7. **Skill tracing** (feature, `0.7.0-mageyuki.3`). Opt-in recording of the
+   skills a generation could load and of the Langfuse skill version a
+   successful `skill` call loaded, through the `skillTracing` plugin option;
+   see [Skill Tracing](./README.md#skill-tracing). It adds
+   `src/skill-tracing.ts` (option parsing, body hashes, the Langfuse skill
+   version cache and the per-instance handle), exports the request limits and
+   the bounded response reader of `src/prompt-link.ts` for reuse without
+   changing them, adds the optional skills arguments of the generation input
+   snapshot and of `traceToolEnd` in `src/langfuse.ts` (with the instance
+   that owns a generation's skills, passed to `startActiveGenerationStep`,
+   `traceGeneration` and the tool start, end and error calls only when skill
+   tracing is on; a placeholder generation holds them unwritten until its
+   owner is known, so another instance never writes them), wires the hooks and
+   the `skill.updated` event in `src/v2.ts`, and adds the README section and
+   tests under `test/integration/`. The OpenCode 1 entry (`src/v1.ts`) is
+   unchanged. The Langfuse versions are shared by all instances of the
+   process; the OpenCode skill list, the option and the sessions' latest
+   generations are kept per instance, because each location has its own
+   skills. The marker symbol
+   `Symbol.for("langfuse.opencode.skillTracing.v1")` detects a shared client
+   created by another build, which has no skill tracing; the plugin then
+   traces without it. It is not proposed upstream.
+
+Without `promptLinking`, `promptVersions` and `skillTracing` options the
+plugin sends the same spans as upstream `v0.7.0` in a process with one
+location; only the
 `langfuse.plugin.version` attribute differs. With several locations, the
 disposal of one location does not end the observations of sessions at other
 locations, which upstream does (change set 5). In any process, a hook or event

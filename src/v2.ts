@@ -6,6 +6,7 @@ import type { ToolDefinition } from "./langfuse.js";
 import { PROMPT_LINKING } from "./prompt-link.js";
 import { createLangfuseRuntime, decodePluginTags } from "./runtime.js";
 import { openSessionHolds } from "./session-holds.js";
+import { openSkillTracing } from "./skill-tracing.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 const SpanContextSchema = Schema.Struct({
@@ -103,6 +104,39 @@ const LangfusePlugin = {
     ) {
       Reflect.apply(promptLinking.register, promptLinking, [options]);
     }
+
+    // This location's skill tracing, when its options enable it (undefined
+    // otherwise, and for a client of another build). The skill list is read
+    // through ctx.skill.list: an older OpenCode or a test context may not
+    // have one, and a test context may throw from its getter.
+    const skillTracing = openSkillTracing(langfuse, {
+      options,
+      listSkills: (() => {
+        try {
+          const skill: unknown = Reflect.get(ctx, "skill");
+          const list: unknown =
+            typeof skill === "object" && skill !== null
+              ? Reflect.get(skill, "list")
+              : undefined;
+          if (typeof list !== "function") {
+            return undefined;
+          }
+          return async () => {
+            const result: unknown = await Reflect.apply(list, skill, []);
+            return result;
+          };
+        } catch {
+          return undefined;
+        }
+      })(),
+    });
+    // Marks the generation skills this instance computes: the shared client
+    // writes them only on a generation this instance starts, never on one
+    // started by an instance without skill tracing or at another location.
+    // Without skill tracing the calls carry no owner and stay as they were.
+    const instanceOwner = Symbol("skill tracing owner");
+    const skillsOwner =
+      skillTracing === undefined ? {} : { skillsOwner: instanceOwner };
 
     // The sessions this instance holds in the shared client (spec D3). The
     // location is read once: an older OpenCode or a test context may not have
@@ -287,11 +321,21 @@ const LangfusePlugin = {
             parameters: tool.input,
           }),
         );
-        langfuse.setGenerationInputSnapshot(input.sessionID, {
+        const snapshot = {
           system: input.system,
           messages: formatMessages(input.messages),
           tools,
-        });
+        };
+        const skills = skillTracing?.generation(input.sessionID, input.system);
+        // Without skills the call is the same as without skill tracing.
+        if (skills === undefined) {
+          langfuse.setGenerationInputSnapshot(input.sessionID, snapshot);
+        } else {
+          langfuse.setGenerationInputSnapshot(input.sessionID, snapshot, {
+            owner: instanceOwner,
+            skills,
+          });
+        }
       }),
     );
 
@@ -299,6 +343,11 @@ const LangfusePlugin = {
       await ctx.tool.hook("execute.before", async (input) => {
         if (!hookMayWrite(input.sessionID)) {
           return;
+        }
+        // Starts reading the skill's versions now, without waiting, so they
+        // may be known when the call ends.
+        if (input.tool === "skill") {
+          skillTracing?.toolStarted(input.input);
         }
         const generation = await readTraceContext(
           input.sessionID,
@@ -342,6 +391,7 @@ const LangfusePlugin = {
           callID: input.id,
           tool: input.tool,
           args: input.input,
+          ...skillsOwner,
         });
         await persistTraceContext(input.sessionID, input.messageID);
       }),
@@ -371,6 +421,7 @@ const LangfusePlugin = {
             args: input.input,
             error: input.error.message,
             completed: Date.now(),
+            ...skillsOwner,
           });
           return;
         }
@@ -383,6 +434,10 @@ const LangfusePlugin = {
                 .filter((part) => part.type === "text")
                 .map((part) => part.text)
                 .join("\n\n");
+        const skills =
+          input.tool === "skill"
+            ? skillTracing?.toolEnded(input.sessionID, input.input, output)
+            : undefined;
         langfuse.traceToolEnd({
           sessionID: input.sessionID,
           messageID: input.messageID,
@@ -391,6 +446,8 @@ const LangfusePlugin = {
           args: input.input,
           title: input.tool,
           output,
+          ...(skills === undefined ? {} : { skills }),
+          ...skillsOwner,
         });
       }),
     );
@@ -412,6 +469,12 @@ const LangfusePlugin = {
               });
               resolvedSessionParents.add(event.data.sessionID);
             }
+            continue;
+          }
+
+          // The skills of this location changed: its list is read again.
+          if (event.type === "skill.updated") {
+            skillTracing?.skillsUpdated();
             continue;
           }
 
@@ -439,6 +502,7 @@ const LangfusePlugin = {
             } else {
               holds.deleted(event.data.sessionID);
             }
+            skillTracing?.forget(event.data.sessionID);
             resolvedSessionParents.delete(event.data.sessionID);
             try {
               let after: string | undefined;
@@ -503,6 +567,7 @@ const LangfusePlugin = {
               model: event.data.model,
               started: event.created,
               snapshot: event.data.snapshot,
+              ...skillsOwner,
             });
             await persistTraceContext(
               event.data.sessionID,
@@ -581,6 +646,7 @@ const LangfusePlugin = {
                   content: details.content,
                 },
               ]),
+              ...skillsOwner,
             });
             generationDetails.delete(event.data.assistantMessageID);
           }
@@ -648,6 +714,7 @@ const LangfusePlugin = {
     return async () => {
       instance.disposed = true;
       holds?.close();
+      skillTracing?.close();
       abort.abort();
       // Hooks are not awaited: a hook may be waiting on the host that is
       // being disposed, and it does nothing when it resumes (design §11 L2).
