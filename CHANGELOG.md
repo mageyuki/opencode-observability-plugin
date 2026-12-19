@@ -4,6 +4,31 @@ This changelog covers the unofficial `@mageyuki/opencode-observability-plugin`
 fork. For upstream changes see the
 [upstream releases](https://github.com/langfuse/opencode-observability-plugin/releases).
 
+## 0.7.0-mageyuki.3
+
+Based on upstream `v0.7.0` (`e7596bd8b15596eb1ce8c443059fbc0920abdbd4`).
+
+### Added
+
+- Skill tracing for OpenCode 2, off unless the plugin option
+  `"skillTracing": { "enabled": true }` is set; see
+  [Skill Tracing](./README.md#skill-tracing). Generations get
+  `langfuse.observation.skills_available`, the skills the agent could load
+  (filtered by the `<available_skills>` list of the system prompt), and each
+  successful `skill` tool call gets the same list with the loaded skill at the
+  Langfuse skill version whose `SKILL.md` body matches the body OpenCode
+  loaded, plus `skillLink` metadata (`name`, `status`, `version`, `sha12`).
+  Langfuse uses this to count loads per registered skill version. The call's
+  input (`{"id": …}`) is recorded unchanged.
+- The versions are read from the Langfuse skills API (`/api/public/skills`)
+  with the configured credentials; only hashes of the bodies are kept.
+  Tracing never waits for that API or for OpenCode's skill list.
+- Invalid `skillTracing` options, including any key other than `enabled`
+  (`inputNameAlias` is not supported), log one warning and disable only skill
+  tracing.
+- Without the option the spans are the same as `0.7.0-mageyuki.2` apart from
+  `langfuse.plugin.version`. OpenCode 1 is not supported.
+
 ## 0.7.0-mageyuki.2
 
 Based on upstream `v0.7.0` (`e7596bd8b15596eb1ce8c443059fbc0920abdbd4`).

@@ -31,20 +31,22 @@ const SNAPSHOT_TTL_MS = 60_000;
 const ABSENT_TTL_MS = 10 * 60_000;
 const REFRESH_AHEAD_MS = 15_000;
 const FORCED_REFRESH_INTERVAL_MS = 10_000;
-const BACKOFF_INITIAL_MS = 10_000;
-const BACKOFF_MAX_MS = 10 * 60_000;
-const REQUEST_TIMEOUT_MS = 3_000;
-const MAX_CONCURRENT_REQUESTS = 2;
-const MAX_VERSIONS = 200;
-const MAX_BODY_BYTES = 1024 * 1024;
-const MAX_RESPONSE_BYTES = MAX_BODY_BYTES + 64 * 1024;
-const MAX_LIST_PAGES = 20;
+// Shared with skill tracing (src/skill-tracing.ts), which reads the same
+// Langfuse with the same limits.
+export const BACKOFF_INITIAL_MS = 10_000;
+export const BACKOFF_MAX_MS = 10 * 60_000;
+export const REQUEST_TIMEOUT_MS = 3_000;
+export const MAX_CONCURRENT_REQUESTS = 2;
+export const MAX_VERSIONS = 200;
+export const MAX_BODY_BYTES = 1024 * 1024;
+export const MAX_RESPONSE_BYTES = MAX_BODY_BYTES + 64 * 1024;
+export const MAX_LIST_PAGES = 20;
 const MAX_CONSTRAINT_LENGTH = 256;
 const MAX_PROMPT_NAMES = 64;
 // The instruction prompt changes often; old versions are not loaded by live
 // sessions, so only the newest ones are indexed.
 const INSTRUCTION_WINDOW = 50;
-const LIST_PAGE_SIZE = 100;
+export const LIST_PAGE_SIZE = 100;
 const PROMPT_REFERENCE_TAG = "@@@langfusePrompt:";
 
 const normalizePromptText = (text: string) =>
@@ -211,7 +213,7 @@ const configConstraint = (config: unknown, key: string) => {
     : ({ valid: false } as const);
 };
 
-const readLimited = async (response: Response, limit: number) => {
+export const readLimited = async (response: Response, limit: number) => {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > limit) {
     await response.body?.cancel();

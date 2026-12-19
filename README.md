@@ -3,9 +3,10 @@
 > [!NOTE]
 > This is `@mageyuki/opencode-observability-plugin`, an **unofficial fork** of
 > [`@langfuse/opencode-observability-plugin`](https://github.com/langfuse/opencode-observability-plugin)
-> that adds [prompt linking](#prompt-linking) and [prompt versions](#prompt-versions).
+> that adds [prompt linking](#prompt-linking), [prompt versions](#prompt-versions)
+> and [skill tracing](#skill-tracing).
 > It is not maintained or supported by Langfuse. Use
-> `@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.2` in place of
+> `@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.3` in place of
 > `@langfuse/opencode-observability-plugin` in the examples below. See
 > [FORK.md](./FORK.md) for the upstream base, the version scheme and the
 > upstream status.
@@ -145,7 +146,7 @@ The plugin can record which version of a global instruction file (`AGENTS.md`) a
 {
   "plugins": [
     {
-      "package": "@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.2",
+      "package": "@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.3",
       "options": {
         "promptLinking": { "agentPrompt": "agents/{agent}" },
         "promptVersions": {
@@ -193,6 +194,45 @@ How it works and its limits:
 - The history is kept per session, so a subagent's generations do not count for its parent's spans. In the Metrics API a subagent turn's score is grouped by the trace root's (the parent's) values.
 - These attributes are written after the Langfuse span processor, so a `LANGFUSE_RELEASE` environment variable does not override them; spans that get no release keep the environment value.
 - The span processors are the same as without the feature. OpenCode 1 is not supported.
+
+## Skill Tracing
+
+The plugin can record which skills each OpenCode 2 generation could load and which [Langfuse skill](https://langfuse.com/docs/skill-management) version a `skill` tool call loaded, so Langfuse can count skill loads per registered version. It is off unless you configure it:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@mageyuki/opencode-observability-plugin@0.7.0-mageyuki.3",
+      "options": {
+        "skillTracing": { "enabled": true },
+      },
+    },
+  ],
+}
+```
+
+`enabled` is the only key. Without `skillTracing`, or with `"enabled": false`, the spans are the same as without the feature. Any other key (`inputNameAlias` is not supported) or a value that is not an object logs one warning and disables only skill tracing.
+
+Values:
+
+- Generations get `langfuse.observation.skills_available`: a JSON array of `{"name": …, "version": …}` sorted by name. The skills are those of OpenCode's skill list for the plugin instance's location; when the system prompt has an `<available_skills>` block, only the ids it lists are kept. `version` is the registered Langfuse version whose `SKILL.md` body matches the local skill's body; when no version is known, the entry has the name only.
+- A successful `skill` tool call reuses the list the same plugin instance computed from its session's latest model input (the `session.context` hook), with the same versions, whether or not that instance also wrote it on a generation (only the loaded skill when that instance saw no model input of the session). Only the loaded skill's entry changes: it is the only entry of that name, at the version that matches the body OpenCode loaded. Its metadata gets `skillLink`: `name` (the call's skill id), `status` (`matched`, `not_registered` or `unavailable`), `version` when matched and `sha12` (the first 12 hex digits of the loaded body's sha256) when the output could be read (it must end with `</skill_content>`). The call's input (`{"id": …}`) is recorded unchanged. A failed call gets neither.
+- `matched`: a registered version has the loaded body. `not_registered`: Langfuse has no skill with that name, or none of its versions has the body. `unavailable`: the versions are not known yet, reading them failed or hit a limit below, the output does not have the expected `<skill_content>` envelope (for example when it was cut short), or Langfuse would not accept the loaded skill's entry (see the next point); in the last case the call gets `skillLink` only.
+- Langfuse rejects the whole list for one entry whose name is not 1 to 128 characters (UTF-16 code units) or whose version is not an integer from 1 to 2147483647, so such entries are left out.
+- When the list exceeds 100 entries or 64 KiB of UTF-8 JSON, entries are dropped from the end in name order and the metadata gets `skillsAvailableTruncated: true`. A call's loaded skill is never dropped.
+- The skills of a generation are written only when the plugin instance that built the model input also starts the generation; an instance without skill tracing, or at another location, that starts it writes none. A generation that a tool call opened before its step started gets them only when that same instance starts the step, or, when no step does, when the call came from that instance.
+
+How it works and its limits:
+
+- A body is compared after converting CRLF and CR to LF and trimming both ends, by its SHA-256. For a registered version it is the `SKILL.md` text after its leading `---` frontmatter block; for a loaded skill it is the text between the `# Skill:` heading and the last `Base directory for this skill:` line of a tool output that ends with `</skill_content>`. Versions are read from the newest down, so among versions with the same body the newest is used.
+- The skill name is the id the `skill` tool was called with (for example `opencode`), not the display name in the output (`OpenCode`); register skills in Langfuse under their ids.
+- The plugin reads `/api/public/skills` with the configured Langfuse credentials, so the key needs read access to skills, and keeps only hashes of the bodies. A Langfuse without that API (a 404 for the first page of the list) is treated as having no skills registered; a later page that is gone is a failure.
+- Tracing never waits for Langfuse or for OpenCode. Reads start in the background when the plugin starts, when OpenCode's skill list arrives, and when a `skill` call starts; a value not known by the time it is written is recorded without a version (`unavailable` on the call). The Langfuse list is read again in the background when it is used and older than 45 seconds; a version's body is read once, and again only after a list read showed the version deleted (above the name's latest version, or the name no longer listed). After a failure the plugin retries with a backoff from 10 seconds to 10 minutes and logs one warning per skill name (and one for the list). A warning names only the HTTP status, `unexpected response`, the page limit (`more than 20 pages of skills`) or `transport failure`; it never contains credentials or skill bodies.
+- OpenCode's skill list is read through the plugin context (`skill.list()`), and again after a `skill.updated` event. A read that answers with an empty list (as OpenCode does right after it starts) or fails leaves no list, even when one was read before; the list is read again when a generation needs it, at most every 5 seconds. Without a usable list (an OpenCode without `skill.list()`, or an empty or failing one), generations list the ids from `<available_skills>` by name only; a missing or failing list logs one warning per plugin instance.
+- Each plugin instance (location) has its own option, skill list and sessions; only the Langfuse versions are shared within the OpenCode process.
+- Limits: at most 20 pages of the skill list, 200 registered skill names per OpenCode process (later names are `unavailable` without requests, with one warning), the newest 200 versions per name (a body only in older versions is `unavailable`), 1 MiB per `SKILL.md` and 1 MiB + 64 KiB per response (the search from the newest version stops at a larger one, so a body found only below it is `unavailable`), and at most 2 concurrent requests with a 3 second timeout. Redirects are refused.
+- OpenCode 1 is not supported.
 
 ## Contributing
 
